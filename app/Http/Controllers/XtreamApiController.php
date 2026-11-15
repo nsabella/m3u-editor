@@ -61,8 +61,10 @@ use App\Services\VodFileNameService;
 use App\Services\WatchHistory\WatchHistoryScrobbler;
 use App\Services\WatchProgressLinker;
 use App\Services\XtreamCategoryService;
+use App\Services\XtreamLoginAuthenticator;
 use App\Settings\GeneralSettings;
 use App\Support\ChannelNumber;
+use App\Support\DvrLibraryFallback;
 use App\Support\EpgProgrammeArtwork;
 use App\Support\EpisodeNumberParser;
 use App\Support\SeriesKey;
@@ -73,6 +75,7 @@ use Dedoc\Scramble\Attributes\QueryParameter;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Config;
@@ -351,14 +354,7 @@ class XtreamApiController extends Controller
         }
 
         $playlistAuth = $authMethod === 'playlist_auth'
-            ? PlaylistAuth::where('username', $username)
-                ->where('password', $password)
-                ->where('enabled', true)
-                ->where(function ($query) {
-                    $query->whereNull('expires_at')
-                        ->orWhere('expires_at', '>', now());
-                })
-                ->first()
+            ? app(XtreamLoginAuthenticator::class)->activePlaylistAuth($username, $password)
             : null;
 
         return $this->handleAs($request, $playlist, $authMethod, (string) $username, (string) $password, $playlistAuth);
@@ -1125,7 +1121,7 @@ class XtreamApiController extends Controller
                         $backdropPaths = json_decode($backdropPaths, true) ?? [];
                     }
                     $backdropPaths = array_filter($backdropPaths);
-                    $clearLogo = $seriesItem->metadata['clearlogo'] ?? null;
+                    $clearLogo = TmdbService::rasterLogoUrl($seriesItem->metadata['clearlogo'] ?? null);
                     if ($playlist->enable_logo_proxy) {
                         $cover = $this->proxyImageUrl($cover, ImageProfile::Poster);
                         $backdropPaths = array_map(fn ($path) => $this->proxyImageUrl($path, ImageProfile::Backdrop), $backdropPaths);
@@ -1262,7 +1258,7 @@ class XtreamApiController extends Controller
 
             if ($dvrGranted) {
                 $seriesItem->load([
-                    'seasons.episodes.dvrRecording' => fn ($query) => $query->with(['dvrSetting', 'recordingRule']),
+                    'seasons.episodes.dvrRecording' => fn ($query) => $query->with(['dvrSetting', 'recordingRule', 'channel']),
                 ]);
             }
 
@@ -1272,7 +1268,7 @@ class XtreamApiController extends Controller
                 $backdropPaths = json_decode($backdropPaths, true) ?? [];
             }
             $backdropPaths = array_filter($backdropPaths);
-            $clearLogo = $seriesItem->metadata['clearlogo'] ?? null;
+            $clearLogo = TmdbService::rasterLogoUrl($seriesItem->metadata['clearlogo'] ?? null);
             if ($playlist->enable_logo_proxy) {
                 $cover = $this->proxyImageUrl($cover, ImageProfile::Poster);
                 $backdropPaths = array_map(fn ($path) => $this->proxyImageUrl($path, ImageProfile::Backdrop), $backdropPaths);
@@ -1342,6 +1338,12 @@ class XtreamApiController extends Controller
                 $seriesInfo['clearlogo'] = $clearLogo;
             }
 
+            // Marks a series the DVR created, so clients can tag it as recorded.
+            // Omitted for ordinary series, keeping those payloads unchanged.
+            if ($seriesItem->import_batch_no === 'dvr') {
+                $seriesInfo['dvr_recording'] = true;
+            }
+
             // "More like this" - persisted on series->metadata['related_tmdb'] during TMDB
             // enrichment, resolved here against the playlist's own VOD/series library.
             // Absent on non-TMDB-enriched rows or when nothing in the library matches,
@@ -1396,13 +1398,17 @@ class XtreamApiController extends Controller
                                     : $episode->info['cover_big'];
                             }
 
-                            $episodeEdlUrl = $dvrGranted
+                            $episodeDvrRecording = $dvrGranted
                                 && $episode->dvrRecording
                                 && $this->dvrRecordingVisibleToCaller($episode->dvrRecording, $authMethod, $playlistAuth)
-                                ? $this->dvrEdlUrl($episode->dvrRecording, $username, $password)
+                                ? $episode->dvrRecording
+                                : null;
+                            $episodeEdlUrl = $episodeDvrRecording
+                                ? $this->dvrEdlUrl($episodeDvrRecording, $username, $password)
                                 : null;
 
-                            $episodeInfo = $episode->info ?? [];
+                            // Internal bookkeeping, not part of the wire format.
+                            $episodeInfo = Arr::except($episode->info ?? [], DvrLibraryFallback::KEY);
                             if (array_key_exists('rating', $episodeInfo)) {
                                 $episodeInfo['rating'] = TmdbRating::suppressIfLowVotes(
                                     $episodeInfo['rating'],
@@ -1425,11 +1431,10 @@ class XtreamApiController extends Controller
                                 'custom_sid' => $episode->custom_sid ?? '',
                                 'stream_id' => $episode->id,
                                 'direct_source' => '',
-                                // Omitted for ordinary episodes — see get_vod_info.
-                                ...($episodeEdlUrl !== null ? [
-                                    'dvr_uuid' => $episode->dvrRecording->uuid,
-                                    'edl_url' => $episodeEdlUrl,
-                                ] : []),
+                                // Omitted for ordinary episodes - see get_vod_info.
+                                ...($episode->dvr_recording_id ? ['dvr_recording' => true] : []),
+                                ...($episodeDvrRecording ? $this->dvrRecordedFields($episodeDvrRecording) : []),
+                                ...($episodeEdlUrl !== null ? ['edl_url' => $episodeEdlUrl] : []),
                             ];
                         }
                     }
@@ -1812,7 +1817,7 @@ class XtreamApiController extends Controller
                 $backdropPaths = json_decode($backdropPaths, true) ?? [];
             }
             $backdropPaths = array_filter($backdropPaths);
-            $clearLogo = $info['clearlogo'] ?? null;
+            $clearLogo = TmdbService::rasterLogoUrl($info['clearlogo'] ?? null);
             if ($playlist->enable_logo_proxy) {
                 $cover = $this->proxyImageUrl($cover, ImageProfile::Poster);
                 $movieImage = $this->proxyImageUrl($movieImage, ImageProfile::Poster);
@@ -1866,20 +1871,21 @@ class XtreamApiController extends Controller
             ];
 
             // When this library item was integrated from a DVR recording, hand
-            // back the recording's commercial-skip EDL so playback from Movies
-            // gets the same comskip support as playback from the Recordings
-            // screen — same file, so the EDL offsets apply unchanged. Keys are
-            // omitted entirely for ordinary VOD, keeping those payloads
-            // byte-identical to before.
+            // back when and where it was recorded, and the recording's
+            // commercial-skip EDL so playback from Movies gets the same comskip
+            // support as playback from the Recordings screen (same file, so the
+            // EDL offsets apply unchanged). Keys are omitted entirely for
+            // ordinary VOD, keeping those payloads byte-identical to before.
             if ($channel->dvr_recording_id && $this->canAdvertiseDvrFeature($playlist, $authMethod, $playlistAuth)) {
-                $dvrRecording = $channel->dvrRecording()->with(['dvrSetting', 'recordingRule'])->first();
-                $dvrEdlUrl = $dvrRecording && $this->dvrRecordingVisibleToCaller($dvrRecording, $authMethod, $playlistAuth)
-                    ? $this->dvrEdlUrl($dvrRecording, $username, $password)
-                    : null;
+                $dvrRecording = $channel->dvrRecording()->with(['dvrSetting', 'recordingRule', 'channel'])->first();
 
-                if ($dvrEdlUrl !== null) {
-                    $defaultInfo['dvr_uuid'] = $dvrRecording->uuid;
-                    $defaultInfo['edl_url'] = $dvrEdlUrl;
+                if ($dvrRecording && $this->dvrRecordingVisibleToCaller($dvrRecording, $authMethod, $playlistAuth)) {
+                    $defaultInfo = [...$defaultInfo, ...$this->dvrRecordedFields($dvrRecording)];
+
+                    $dvrEdlUrl = $this->dvrEdlUrl($dvrRecording, $username, $password);
+                    if ($dvrEdlUrl !== null) {
+                        $defaultInfo['edl_url'] = $dvrEdlUrl;
+                    }
                 }
             }
 
@@ -1908,6 +1914,12 @@ class XtreamApiController extends Controller
             // those responses stay byte-identical.
             if (! empty($clearLogo)) {
                 $defaultInfo['clearlogo'] = $clearLogo;
+            }
+
+            // Marks a movie added from a DVR recording, for every viewer (the
+            // recorded-at fields above need DVR access). Omitted for ordinary VOD.
+            if ($channel->dvr_recording_id) {
+                $defaultInfo['dvr_recording'] = true;
             }
 
             // "More like this" - persisted on channel->info['related_tmdb'] during TMDB
@@ -4774,7 +4786,7 @@ class XtreamApiController extends Controller
 
         $query = DvrRecording::whereIn('dvr_setting_id', $dvrSettingIds)
             ->when($playlistAuth, fn ($q) => $q->where('playlist_auth_id', $playlistAuth->id))
-            ->with(['channel', 'dvrSetting', 'recordingRule'])
+            ->with(['channel.epgChannel', 'dvrSetting', 'recordingRule', 'vodChannel', 'vodEpisode.series'])
             ->orderByDesc('scheduled_start')
             // Tie-breaker so limit/offset pages stay stable when recordings
             // share a start time (a series rule can schedule several airings
@@ -4813,7 +4825,7 @@ class XtreamApiController extends Controller
         $recording = DvrRecording::whereIn('dvr_setting_id', $dvrSettingIds)
             ->where('uuid', $uuid)
             ->when($playlistAuth, fn ($q) => $q->where('playlist_auth_id', $playlistAuth->id))
-            ->with(['channel', 'dvrSetting', 'recordingRule'])
+            ->with(['channel.epgChannel', 'dvrSetting', 'recordingRule', 'vodChannel', 'vodEpisode.series'])
             ->first();
 
         if (! $recording) {
@@ -5642,6 +5654,22 @@ class XtreamApiController extends Controller
     }
 
     /**
+     * The DVR recording behind a library item, for clients to show alongside
+     * it: its uuid (to manage it, e.g. delete_dvr_recording), and when and
+     * from which channel it was recorded. Absent fields are left out.
+     *
+     * @return array{dvr_uuid: string, dvr_recorded_at?: string, dvr_channel_name?: string}
+     */
+    private function dvrRecordedFields(DvrRecording $recording): array
+    {
+        return array_filter([
+            'dvr_uuid' => $recording->uuid,
+            'dvr_recorded_at' => $recording->recordedAt()?->toIso8601String(),
+            'dvr_channel_name' => $recording->sourceChannelName(),
+        ], fn (?string $value): bool => $value !== null && $value !== '');
+    }
+
+    /**
      * Build the commercial-skip (EDL) URL for a completed recording, or null
      * when comskip did not run for it.
      *
@@ -5653,6 +5681,19 @@ class XtreamApiController extends Controller
      * setting advertises an EDL that was never produced (rule off, setting on)
      * and hides one that was (rule on, setting off).
      */
+    /**
+     * An image path from a DVR recording as an absolute URL: stored URLs pass
+     * through, relative paths (generated DVR art) get the Xtream base URL.
+     */
+    private function dvrImageUrl(?string $path, string $baseUrl): ?string
+    {
+        if (empty($path)) {
+            return null;
+        }
+
+        return filter_var($path, FILTER_VALIDATE_URL) ? $path : $baseUrl.'/'.ltrim($path, '/');
+    }
+
     private function dvrEdlUrl(DvrRecording $recording, string $username, string $password): ?string
     {
         if ($recording->status !== DvrRecordingStatus::Completed || ! $recording->shouldRunComskip()) {
@@ -5698,6 +5739,8 @@ class XtreamApiController extends Controller
             'status' => $recording->status->value,
             'channel_name' => $recording->channel?->title ?? $recording->channel?->name,
             'channel_id' => $recording->channel_id,
+            'channel_icon' => $this->dvrImageUrl($recording->channel_icon, $baseUrl),
+            'poster' => $this->dvrImageUrl($recording->libraryPoster(), $baseUrl),
             'scheduled_start' => $recording->scheduled_start?->toIso8601String(),
             'scheduled_end' => $recording->scheduled_end?->toIso8601String(),
             'actual_start' => $recording->actual_start?->toIso8601String(),
@@ -6094,17 +6137,10 @@ class XtreamApiController extends Controller
      */
     private function authenticate(Request $request)
     {
-        $username = $request->input('username');
-        $password = $request->input('password');
-
-        $result = PlaylistFacade::authenticate($username, $password);
-
-        // Ensure Xtream API output is enabled for this playlist
-        if (is_array($result) && $result[0] !== null && ! $result[0]->xapi_enabled) {
-            $result[0] = null;
-        }
-
-        return $result;
+        return app(XtreamLoginAuthenticator::class)->authenticate(
+            $request->input('username'),
+            $request->input('password'),
+        );
     }
 
     private function formatRuntimeFromSeconds(?int $seconds): ?string
