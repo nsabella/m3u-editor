@@ -49,6 +49,7 @@ use Filament\Actions\ViewAction;
 use Filament\Forms;
 use Filament\Forms\Components\CheckboxList;
 use Filament\Forms\Components\DatePicker;
+use Filament\Forms\Components\Repeater;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
@@ -71,7 +72,6 @@ use Filament\Tables\Enums\RecordActionsPosition;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
@@ -133,6 +133,7 @@ class SeriesResource extends Resource implements CopilotResource
                     'playlist' => fn ($q) => $q->select('id', 'name', 'uuid', 'auto_sort'),
                 ]);
             })
+            ->deferLoading()
             ->paginated([10, 25, 50, 100])
             ->defaultPaginationPageOption(25)
             ->defaultSort('sort')
@@ -209,6 +210,13 @@ class SeriesResource extends Resource implements CopilotResource
                 ->counts('episodes')
                 ->badge()
                 ->toggleable()
+                ->sortable(),
+            TextColumn::make('failovers_count')
+                ->label(__('Failovers'))
+                ->counts('failovers')
+                ->badge()
+                ->tooltip(__('Linked failover series'))
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             TextColumn::make('cached_episodes_count')
                 ->label(__('Cached'))
@@ -347,6 +355,8 @@ class SeriesResource extends Resource implements CopilotResource
             ->modalHeading(__('Cache all episodes?'))
             ->modalDescription(fn (Series $record): string => __('Queue background downloads of every episode of ":name" to local storage, or add the series to Sonarr if Sonarr is set up for caching. Episodes that are already cached or queued are skipped.', ['name' => $record->name]))
             ->modalSubmitActionLabel(__('Cache all episodes'))
+            ->disabled(fn (Series $record): bool => ! self::hasEpisodesToCache($record))
+            ->tooltip(fn (Series $record): ?string => self::hasEpisodesToCache($record) ? null : __('No episodes to cache yet. Run Fetch Provider Metadata first.'))
             ->action(function (Series $record): void {
                 $counts = app(CachedContentDispatchService::class)->dispatchSeries($record);
                 CachedContentDispatchService::summaryNotification($counts)->send();
@@ -370,8 +380,9 @@ class SeriesResource extends Resource implements CopilotResource
             ->modalHeading(__('Cache all episodes from selected series?'))
             ->modalDescription(__('Queue background downloads of every episode of every selected series to local storage, or add each series to Sonarr if Sonarr is set up for caching. Episodes that are already cached, queued, or have no cacheable source URL are skipped.'))
             ->modalSubmitActionLabel(__('Cache all episodes'))
-            ->action(function (Collection $records): void {
-                QueueCachedContentDownloads::dispatch('series', $records->modelKeys(), auth()->id());
+            ->fetchSelectedRecords(false)
+            ->action(function (Builder $recordsQuery): void {
+                QueueCachedContentDownloads::dispatch('series', PlaylistService::selectedRecordIds($recordsQuery), auth()->id());
             })->after(function () {
                 Notification::make()
                     ->success()
@@ -380,6 +391,68 @@ class SeriesResource extends Resource implements CopilotResource
                     ->send();
             })
             ->deselectRecordsAfterCompletion();
+    }
+
+    /**
+     * Season-scoped variant of `getCacheAllEpisodesAction()`: queues only the
+     * episodes of the chosen seasons, and a series added to Sonarr monitors
+     * only those seasons.
+     */
+    public static function getCacheSeasonsAction(): Action
+    {
+        return Action::make('cache_seasons')
+            ->label(__('Cache seasons'))
+            ->icon('heroicon-o-arrow-down-tray')
+            ->color('gray')
+            ->visible(fn (Series $record): bool => app(CachedContentDispatchService::class)->isEnabled()
+                && filled($record->playlist_id))
+            ->modalIcon('heroicon-o-arrow-down-tray')
+            ->modalHeading(__('Cache seasons'))
+            ->modalDescription(fn (Series $record): string => __('Queue background downloads of every episode in the selected seasons of ":name" to local storage, or request them from Sonarr if Sonarr is set up for caching. Episodes that are already cached or queued are skipped.', ['name' => $record->name]))
+            ->modalSubmitActionLabel(__('Cache seasons'))
+            ->disabled(fn (Series $record): bool => ! self::hasEpisodesToCache($record))
+            ->tooltip(fn (Series $record): ?string => self::hasEpisodesToCache($record) ? null : __('No episodes to cache yet. Run Fetch Provider Metadata first.'))
+            ->schema([
+                CheckboxList::make('seasons')
+                    ->label(__('Seasons'))
+                    ->required()
+                    ->columns(2)
+                    ->options(fn (Series $record): array => $record->episodes()
+                        ->reorder()
+                        ->whereNotNull('season')
+                        ->selectRaw('season, count(*) as episode_count')
+                        ->groupBy('season')
+                        ->orderBy('season')
+                        ->toBase()
+                        ->get()
+                        ->mapWithKeys(fn (object $row): array => [
+                            (int) $row->season => trans_choice('Season :season (:count episode)|Season :season (:count episodes)', (int) $row->episode_count, [
+                                'season' => (int) $row->season,
+                                'count' => (int) $row->episode_count,
+                            ]),
+                        ])
+                        ->all()),
+            ])
+            ->action(function (Series $record, array $data): void {
+                $seasons = array_map('intval', $data['seasons'] ?? []);
+                $counts = app(CachedContentDispatchService::class)->dispatchSeries($record, $seasons);
+                CachedContentDispatchService::summaryNotification($counts)->send();
+            });
+    }
+
+    /**
+     * Whether the series has any episodes for the cache actions to queue. A
+     * series whose metadata hasn't been fetched yet has none. Uses the
+     * `episodes_count` the series table already loads when its Episodes
+     * column is visible, so the list page needs no extra query per row.
+     */
+    private static function hasEpisodesToCache(Series $record): bool
+    {
+        $loadedCount = $record->getAttributes()['episodes_count'] ?? null;
+
+        return $loadedCount !== null
+            ? (int) $loadedCount > 0
+            : $record->episodes()->exists();
     }
 
     public static function getTableActions(): array
@@ -499,6 +572,7 @@ class SeriesResource extends Resource implements CopilotResource
                                         TextInput::make('search_query')
                                             ->label(__('Search Query'))
                                             ->placeholder(__('Enter series name...'))
+                                            ->helperText(__('Search by title, or enter a TMDB ID or themoviedb.org link.'))
                                             ->required()
                                             ->columnSpan(2),
                                         TextInput::make('search_year')
@@ -637,6 +711,7 @@ class SeriesResource extends Resource implements CopilotResource
                     ->modalIcon('heroicon-o-signal')
                     ->modalDescription(__('Probe all episodes of this series with ffprobe to collect stream metadata (codec, resolution, bitrate, HDR). This data enables Trash Guide naming with stream-stat-based detection.'))
                     ->modalSubmitActionLabel(__('Start probing')),
+                self::getCacheSeasonsAction(),
                 self::getCacheAllEpisodesAction(),
                 DeleteAction::make()
                     ->modalIcon('heroicon-o-trash')
@@ -696,9 +771,10 @@ class SeriesResource extends Resource implements CopilotResource
                                     ])->pluck('name', 'id')
                             )->searchable(),
                     ])
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         $category = Category::findOrFail($data['category']);
-                        foreach ($records as $record) {
+                        foreach (PlaylistService::lazySelectedRecords($recordsQuery) as $record) {
                             // Update the series to the new category
                             // This will change the category_id for the series in the database
                             // to reflect the new category
@@ -745,8 +821,9 @@ class SeriesResource extends Resource implements CopilotResource
                                 AssetPickerAction::browse('cover'),
                             ]),
                     ])
-                    ->action(function (Collection $records, array $data): void {
-                        Series::whereIn('id', $records->pluck('id')->toArray())
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
+                        Series::whereKey(PlaylistService::selectedRecordIds($recordsQuery))
                             ->update([
                                 'cover' => empty($data['cover']) ? null : $data['cover'],
                             ]);
@@ -765,8 +842,9 @@ class SeriesResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Apply URL')),
                 BulkAction::make('refresh_logo_cache')
                     ->label(__('Refresh poster cache (selected)'))
-                    ->action(function (Collection $records): void {
-                        $urls = $records
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        $urls = Series::whereKey(PlaylistService::selectedRecordIds($recordsQuery))
                             ->pluck('cover')
                             ->filter()
                             ->values()
@@ -799,8 +877,9 @@ class SeriesResource extends Resource implements CopilotResource
                             ->helperText(__('Overwrite existing metadata? Episodes and seasons will always be fetched/updated.'))
                             ->default(false),
                     ])
-                    ->action(function ($records, array $data) {
-                        foreach ($records as $record) {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data) {
+                        foreach (PlaylistService::lazySelectedRecords($recordsQuery) as $record) {
                             app('Illuminate\Contracts\Bus\Dispatcher')
                                 ->dispatch(new ProcessM3uImportSeriesEpisodes(
                                     playlistSeries: $record,
@@ -829,7 +908,8 @@ class SeriesResource extends Resource implements CopilotResource
                             ->helperText(__('Overwrite existing TMDB metadata? If disabled, only series missing metadata are fetched.'))
                             ->default(false),
                     ])
-                    ->action(function ($records, $data) {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data) {
                         $settings = app(GeneralSettings::class);
                         if (empty($settings->tmdb_api_key)) {
                             Notification::make()
@@ -842,7 +922,7 @@ class SeriesResource extends Resource implements CopilotResource
                             return;
                         }
 
-                        $seriesIds = $records->pluck('id')->toArray();
+                        $seriesIds = PlaylistService::selectedRecordIds($recordsQuery);
 
                         app('Illuminate\Contracts\Bus\Dispatcher')
                             ->dispatch(new FetchTmdbIds(
@@ -866,8 +946,9 @@ class SeriesResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Yes, fetch metadata now')),
                 BulkAction::make('sync')
                     ->label(__('Sync Series .strm files'))
-                    ->action(function ($records) {
-                        $seriesIds = $records->pluck('id')->all();
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery) {
+                        $seriesIds = PlaylistService::selectedRecordIds($recordsQuery);
                         if (empty($seriesIds)) {
                             return;
                         }
@@ -967,7 +1048,8 @@ class SeriesResource extends Resource implements CopilotResource
                                 ->placeholder(__('Leave empty to remove')),
                         ];
                     })
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         app('Illuminate\Contracts\Bus\Dispatcher')
                             ->dispatch(new SeriesFindAndReplace(
                                 user_id: auth()->id(), // The ID of the user who owns the content
@@ -975,7 +1057,7 @@ class SeriesResource extends Resource implements CopilotResource
                                 column: $data['column'] ?? 'title',
                                 find_replace: $data['find_replace'] ?? null,
                                 replace_with: $data['replace_with'] ?? '',
-                                series: $records
+                                series_ids: PlaylistService::selectedRecordIds($recordsQuery),
                             ));
                     })->after(function () {
                         Notification::make()
@@ -996,8 +1078,9 @@ class SeriesResource extends Resource implements CopilotResource
             BulkModalActionGroup::section('Probing', [
                 BulkAction::make('enable-probing')
                     ->label(__('Enable Probing'))
-                    ->action(function (Collection $records): void {
-                        $seriesIds = $records->pluck('id')->all();
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        $seriesIds = PlaylistService::selectedRecordIds($recordsQuery);
                         Episode::whereIn('series_id', $seriesIds)->notAioManaged()->update(['probe_enabled' => true]);
                     })->after(function () {
                         Notification::make()
@@ -1015,8 +1098,9 @@ class SeriesResource extends Resource implements CopilotResource
                 BulkAction::make('disable-probing')
                     ->label(__('Disable Probing'))
                     ->color('warning')
-                    ->action(function (Collection $records): void {
-                        $seriesIds = $records->pluck('id')->all();
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        $seriesIds = PlaylistService::selectedRecordIds($recordsQuery);
                         Episode::whereIn('series_id', $seriesIds)->update(['probe_enabled' => false]);
                     })->after(function () {
                         Notification::make()
@@ -1033,8 +1117,9 @@ class SeriesResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Disable now')),
                 BulkAction::make('probe-streams')
                     ->label(__('Probe Streams'))
-                    ->action(function (Collection $records): void {
-                        $seriesIds = $records->pluck('id')->all();
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        $seriesIds = PlaylistService::selectedRecordIds($recordsQuery);
                         $episodeIds = Episode::whereIn('series_id', $seriesIds)
                             ->eligibleForProbe()
                             ->pluck('id')
@@ -1084,10 +1169,9 @@ class SeriesResource extends Resource implements CopilotResource
             BulkModalActionGroup::section('Enable / Disable', [
                 BulkAction::make('enable')
                     ->label(__('Enable selected'))
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Series::whereIn('id', $chunk->pluck('id'))->update(['enabled' => true]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['enabled' => true]);
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1104,10 +1188,9 @@ class SeriesResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Yes, enable now')),
                 BulkAction::make('disable')
                     ->label(__('Disable selected'))
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Series::whereIn('id', $chunk->pluck('id'))->update(['enabled' => false]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['enabled' => false]);
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1263,8 +1346,75 @@ class SeriesResource extends Resource implements CopilotResource
                                         ->placeholder(__('/Series')),
                                 ]),
                         ]),
+                    Section::make(__('Failover Series'))
+                        ->columnSpanFull()
+                        ->icon('heroicon-o-arrows-right-left')
+                        ->description(__('The same series in other playlists, tried in order when an episode fails. Episodes are linked by TMDB ID, or by season and episode number.'))
+                        ->collapsible()
+                        ->compact()
+                        ->collapsed()
+                    // AIOStreams series manage their own episode failovers from ranked stream
+                    // candidates, which would conflict with links made here.
+                        ->hidden(fn (?Series $record): bool => $record === null || (bool) $record->aio_integration_id)
+                        ->schema([
+                            Repeater::make('failovers')
+                                ->relationship()
+                                ->hiddenLabel()
+                                ->reorderable()
+                                ->reorderableWithButtons()
+                                ->orderColumn('sort')
+                                ->simple(
+                                    Select::make('series_failover_id')
+                                        ->label(__('Failover Series'))
+                                        ->options(fn (?int $state): array => $state
+                                            ? self::failoverSeriesOptions(Series::query()->whereKey($state))
+                                            : [])
+                                        ->searchable()
+                                        ->getSearchResultsUsing(fn (string $search, Get $get, $livewire): array => self::failoverSeriesOptions(
+                                            Series::query()
+                                                ->where('user_id', auth()->id())
+                                                ->whereNot('id', self::formOwnerSeriesId($livewire))
+                                                ->whereNotIn('id', collect($get('../../failovers') ?? [])->pluck('series_failover_id')->filter()->all())
+                                                ->whereLike('name', "%{$search}%")
+                                                ->limit(50)
+                                        ))
+                                        ->required()
+                                )
+                                ->distinct()
+                                ->addActionLabel(__('Add failover series'))
+                                ->columnSpanFull()
+                                ->defaultItems(0),
+                        ]),
                 ]),
         ];
+    }
+
+    /**
+     * "Series name [Playlist name]" options for the Failover Series picker.
+     *
+     * @param  Builder<Series>  $query
+     * @return array<int, string>
+     */
+    private static function failoverSeriesOptions(Builder $query): array
+    {
+        return $query->with('playlist:id,name')
+            ->get(['id', 'name', 'playlist_id'])
+            ->mapWithKeys(fn (Series $series): array => [
+                $series->id => $series->name.' ['.($series->playlist?->name ?? __('Unknown')).']',
+            ])
+            ->all();
+    }
+
+    /**
+     * The series being edited, whether the form is on the edit page or in an edit
+     * slide-over, so it can be left out of its own failover choices.
+     */
+    private static function formOwnerSeriesId(mixed $livewire): int
+    {
+        $record = method_exists($livewire, 'getRecord') ? $livewire->getRecord() : null;
+        $record ??= method_exists($livewire, 'getMountedAction') ? $livewire->getMountedAction()?->getRecord() : null;
+
+        return $record instanceof Series ? $record->id : 0;
     }
 
     public static function getFormSteps(): array
@@ -1295,18 +1445,18 @@ class SeriesResource extends Resource implements CopilotResource
                             if (! $playlist) {
                                 return [];
                             }
-                            $xtreamConfig = Playlist::find($playlist)->xtream_config ?? [];
+                            $sourcePlaylist = Playlist::find($playlist);
+                            $xtreamConfig = $sourcePlaylist?->xtream_config ?? [];
                             $xtremeUrl = $xtreamConfig['url'] ?? '';
                             $xtreamUser = $xtreamConfig['username'] ?? '';
                             $xtreamPass = $xtreamConfig['password'] ?? '';
                             $cacheKey = 'xtream_series_categories_'.md5($xtremeUrl.$xtreamUser.$xtreamPass);
-                            $cachedCategories = Cache::remember($cacheKey, 60 * 1, function () use ($xtremeUrl, $xtreamUser, $xtreamPass) {
-                                $service = new XtreamService;
-                                $xtream = $service->init(xtream_config: [
+                            $cachedCategories = Cache::remember($cacheKey, 60 * 1, function () use ($xtremeUrl, $xtreamUser, $xtreamPass, $sourcePlaylist) {
+                                $xtream = XtreamService::make(xtream_config: [
                                     'url' => $xtremeUrl,
                                     'username' => $xtreamUser,
                                     'password' => $xtreamPass,
-                                ]);
+                                ])->withRequestSettings($sourcePlaylist?->user_agent, $sourcePlaylist?->disable_ssl_verification);
                                 $userInfo = $xtream->authenticate();
                                 if (! ($userInfo['auth'] ?? false)) {
                                     return [];
@@ -1386,17 +1536,18 @@ class SeriesResource extends Resource implements CopilotResource
                             if (! $playlist) {
                                 return [];
                             }
-                            $xtreamConfig = Playlist::find($playlist)->xtream_config ?? [];
+                            $sourcePlaylist = Playlist::find($playlist);
+                            $xtreamConfig = $sourcePlaylist?->xtream_config ?? [];
                             $xtremeUrl = $xtreamConfig['url'] ?? '';
                             $xtreamUser = $xtreamConfig['username'] ?? '';
                             $xtreamPass = $xtreamConfig['password'] ?? '';
                             $cacheKey = 'xtream_category_series'.md5($xtremeUrl.$xtreamUser.$xtreamPass.$category);
-                            $cachedCategories = Cache::remember($cacheKey, 60 * 1, function () use ($xtremeUrl, $xtreamUser, $xtreamPass, $category) {
+                            $cachedCategories = Cache::remember($cacheKey, 60 * 1, function () use ($xtremeUrl, $xtreamUser, $xtreamPass, $category, $sourcePlaylist) {
                                 $xtream = XtreamService::make(xtream_config: [
                                     'url' => $xtremeUrl,
                                     'username' => $xtreamUser,
                                     'password' => $xtreamPass,
-                                ]);
+                                ])->withRequestSettings($sourcePlaylist?->user_agent, $sourcePlaylist?->disable_ssl_verification);
                                 $userInfo = $xtream->authenticate();
                                 if (! ($userInfo['auth'] ?? false)) {
                                     return [];

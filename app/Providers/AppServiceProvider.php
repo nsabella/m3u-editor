@@ -12,6 +12,7 @@ use App\Events\EpgUpdated;
 use App\Events\PlaylistCreated;
 use App\Events\PlaylistDeleted;
 use App\Events\PlaylistUpdated;
+use App\Filament\Support\LazyPanelRegistry;
 use App\Http\Middleware\EnsureUserCanUseCopilot;
 use App\Jobs\ProcessChannelScrubber;
 use App\Jobs\SyncMediaServer;
@@ -36,11 +37,13 @@ use App\Models\StreamFileSetting;
 use App\Models\StreamProfile;
 use App\Models\User;
 use App\Notifications\Notification as AppNotification;
+use App\Services\AlertService;
 use App\Services\DateFormatService;
 use App\Services\EpgCacheService;
 use App\Services\GitInfoService;
 use App\Services\NetworkBroadcastService;
 use App\Services\NetworkChannelSyncService;
+use App\Services\OptionalQueueSupervisors;
 use App\Services\PlaylistService;
 use App\Services\ProxyService;
 use App\Services\SortService;
@@ -59,6 +62,7 @@ use Filament\Forms\Components\Field;
 use Filament\Forms\Components\FileUpload;
 use Filament\Infolists\Components\ImageEntry;
 use Filament\Notifications\Notification as FilamentNotification;
+use Filament\PanelRegistry;
 use Filament\Schemas\Components\Fieldset;
 use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Components\Section;
@@ -67,11 +71,14 @@ use Filament\Tables\Columns\ImageColumn;
 use Filament\Tables\Table;
 use Filament\View\PanelsRenderHook;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Console\Events\CommandStarting;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
+use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\Looping;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -108,6 +115,13 @@ class AppServiceProvider extends ServiceProvider
         $this->app->scoped(AiManager::class, fn ($app) => new PatchedAiManager($app));
 
         $this->app->singleton(GitInfoService::class);
+
+        // Replaces Filament's registry (bound by FilamentServiceProvider, which registers
+        // before app providers) so Horizon, Reverb and the scheduler build panels on first
+        // use instead of at boot. See LazyPanelRegistry.
+        $this->app->singleton(PanelRegistry::class, fn ($app): LazyPanelRegistry => new LazyPanelRegistry(
+            LazyPanelRegistry::shouldDeferPanels($app),
+        ));
 
         // Detect HTTPS before any provider boot() runs, so package providers
         // calling asset() during their boot() get the correct scheme. We can't
@@ -201,6 +215,25 @@ class AppServiceProvider extends ServiceProvider
         // what's configured, without requiring a worker restart.
         Event::listen(JobProcessing::class, function (): void {
             $this->applyTimezoneFromSettings();
+        });
+
+        // Keep an alert delivery job (Telegram, email, Discord, Slack) that
+        // fails from raising another alert. The worker reports each failed
+        // attempt as an error log after the job's own events have fired, so
+        // the flag is only cleared on success or on the worker's next loop.
+        Event::listen(JobProcessing::class, function (JobProcessing $event): void {
+            AlertService::trackRunningJob($event->job->resolveName());
+        });
+        Event::listen([JobProcessed::class, Looping::class], function (): void {
+            AlertService::trackRunningJob(null);
+        });
+
+        // Leave out the Horizon supervisors of optional features nobody uses yet; a
+        // scheduled check starts them once the feature is used. See OptionalQueueSupervisors.
+        Event::listen(CommandStarting::class, function (CommandStarting $event): void {
+            if ($event->command === 'horizon') {
+                app(OptionalQueueSupervisors::class)->leaveOutUnusedSupervisors();
+            }
         });
 
         // Inject Copilot API key from settings into the Laravel AI config

@@ -35,15 +35,32 @@ class PairDevice extends Page
     /** @var array<string, mixed> */
     public ?array $data = [];
 
+    /**
+     * Open to every user, unlike the rest of the Devices cluster: a pairing can
+     * only grant the signed-in user's own Playlist Auths.
+     */
     public static function canAccess(): bool
     {
-        return auth()->check() && auth()->user()->isAdmin()
-            && TvDeviceResource::isDevicePairingEnabled();
+        return auth()->check() && TvDeviceResource::isDevicePairingEnabled();
     }
 
     public static function shouldRegisterNavigation(): bool
     {
         return TvDeviceResource::isDevicePairingEnabled();
+    }
+
+    /**
+     * Without access to the Devices cluster this is a standalone page, linked
+     * from the Playlist group (see AdminNavigationSchema).
+     */
+    public function getSubNavigation(): array
+    {
+        return DevicesCluster::canAccess() ? parent::getSubNavigation() : [];
+    }
+
+    public function getBreadcrumbs(): array
+    {
+        return DevicesCluster::canAccess() ? parent::getBreadcrumbs() : [];
     }
 
     public static function getNavigationLabel(): string
@@ -72,13 +89,15 @@ class PairDevice extends Page
     }
 
     /**
-     * One empty row, keyed the way Filament keys repeater items.
+     * One empty row, keyed the way Filament keys repeater items and shaped
+     * like a simple repeater's raw item, so the row's select has a
+     * `playlist_auth_id` key to bind to in the browser.
      *
-     * @return array<string, null>
+     * @return array<string, array{playlist_auth_id: null}>
      */
     private static function emptyCredentialRows(): array
     {
-        return [(string) Str::uuid() => null];
+        return [(string) Str::uuid() => ['playlist_auth_id' => null]];
     }
 
     public function content(Schema $schema): Schema

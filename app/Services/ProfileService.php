@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Jobs\RefreshPlaylistProfiles;
 use App\Models\Playlist;
 use App\Models\PlaylistProfile;
 use Illuminate\Contracts\Cache\LockTimeoutException;
@@ -279,12 +280,25 @@ class ProfileService
         // count that's a few milliseconds stale is fine because the reservation set
         // (checked inside the lock via countPendingReservations()) is what actually
         // prevents concurrent requests from over-allocating a slot.
-        $profileIds = $playlist->enabledProfiles()
-            ->when($excludeProfileId, fn ($query) => $query->where('id', '!=', $excludeProfileId))
-            ->pluck('id')
-            ->map(fn ($id) => (string) $id)
-            ->all();
-        $proxyCounts = M3uProxyService::getActiveStreamsCountsBatch('provider_profile_id', $profileIds);
+        $candidateProfiles = $playlist->enabledProfiles()
+            ->when($excludeProfileId, fn ($query) => $query->where('id', '!=', $excludeProfileId));
+
+        $redirectService = null;
+
+        if ($playlist->usesProfileRedirect()) {
+            // Redirect mode: redirected streams never reach m3u-proxy, so the proxy's
+            // own counts would miss them. Use the same counts Redirect mode uses: the
+            // network part here, the redirect assignments inside the lock below.
+            $redirectService = app(ProviderProfileRedirectService::class);
+            $redirectProfiles = $candidateProfiles->get();
+            $redirectBaseCounts = $redirectService->fetchBaseCounts($playlist, $redirectProfiles);
+        } else {
+            $profileIds = $candidateProfiles
+                ->pluck('id')
+                ->map(fn ($id) => (string) $id)
+                ->all();
+            $proxyCounts = M3uProxyService::getActiveStreamsCountsBatch('provider_profile_id', $profileIds);
+        }
 
         $lockKey = "profile_select_lock:playlist:{$playlist->id}";
         $reservationId = 'reservation:'.bin2hex(random_bytes(8));
@@ -329,12 +343,20 @@ class ProfileService
             }
 
             // Inside the lock: select + increment atomically
+            if ($redirectService) {
+                $proxyCounts = $redirectService->connectionCounts($playlist, $redirectProfiles, $redirectBaseCounts, null);
+            }
+
             $profile = static::selectProfile($playlist, $excludeProfileId, $forceSelect, $clientIdentifier, $proxyCounts);
 
             if ($profile) {
                 // Reserve the slot immediately so the next concurrent request
                 // sees the updated count and picks a different profile (or waits).
                 static::incrementConnections($profile, $reservationId);
+
+                if ($redirectService) {
+                    $redirectService->recordProxyStream($profile, $reservationId);
+                }
 
                 // Mark this channel as having a pending reservation (short TTL so
                 // it self-expires if stream creation fails before finalizeReservation).
@@ -626,8 +648,14 @@ class ProfileService
 
         return Cache::remember("pool_status_{$playlist->id}", 5, function () use ($playlist) {
             $allProfiles = $playlist->profiles()->get();
-            $profileIds = $allProfiles->pluck('id')->map(fn ($id) => (string) $id)->all();
-            $proxyCounts = M3uProxyService::getActiveStreamsCountsBatch('provider_profile_id', $profileIds);
+
+            if ($playlist->usesProfileRedirect()) {
+                // Redirected streams never reach m3u-proxy; count them the way Redirect mode does.
+                $proxyCounts = app(ProviderProfileRedirectService::class)->poolStatusCounts($playlist, $allProfiles);
+            } else {
+                $profileIds = $allProfiles->pluck('id')->map(fn ($id) => (string) $id)->all();
+                $proxyCounts = M3uProxyService::getActiveStreamsCountsBatch('provider_profile_id', $profileIds);
+            }
 
             $profiles = [];
             $totalCapacity = 0;
@@ -786,7 +814,11 @@ class ProfileService
             ];
         }
 
-        return static::testCredentials($xtreamConfig);
+        return static::testCredentials(
+            $xtreamConfig,
+            $profile->playlist?->user_agent,
+            $profile->playlist?->disable_ssl_verification,
+        );
     }
 
     /**
@@ -796,8 +828,10 @@ class ProfileService
      * useful for the "Test Profile" action in the UI.
      *
      * @param  array  $xtreamConfig  Array with 'url', 'username', 'password' keys
+     * @param  string|null  $userAgent  User agent of the playlist the credentials belong to
+     * @param  bool|null  $disableSslVerification  SSL setting of the playlist the credentials belong to
      */
-    public static function testCredentials(array $xtreamConfig): array
+    public static function testCredentials(array $xtreamConfig, ?string $userAgent = null, ?bool $disableSslVerification = null): array
     {
         try {
             if (empty($xtreamConfig['url']) || empty($xtreamConfig['username']) || empty($xtreamConfig['password'])) {
@@ -807,14 +841,8 @@ class ProfileService
                 ];
             }
 
-            $xtream = XtreamService::make(xtream_config: $xtreamConfig);
-
-            if (! $xtream) {
-                return [
-                    'valid' => false,
-                    'error' => 'Failed to connect to provider',
-                ];
-            }
+            $xtream = XtreamService::make(xtream_config: $xtreamConfig)
+                ->withRequestSettings($userAgent, $disableSslVerification);
 
             $userInfo = $xtream->userInfo(timeout: 5);
 
@@ -865,7 +893,7 @@ class ProfileService
             'password' => $config['password'] ?? '',
         ];
 
-        $testResult = static::testCredentials($xtreamConfig);
+        $testResult = static::testCredentials($xtreamConfig, $playlist->user_agent, $playlist->disable_ssl_verification);
         $maxStreams = $testResult['valid'] ? $testResult['max_connections'] : 1;
 
         $profile = PlaylistProfile::create([
@@ -922,11 +950,20 @@ class ProfileService
             $primaryProfile->username !== $newUsername ||
             $primaryProfile->password !== $newPassword
         ) {
+            // The stored provider info (and an auto-disable after it reported the
+            // subscription expired) belonged to the previous account. The primary has
+            // no enable toggle in the UI, so a stale disable would otherwise be permanent.
             $primaryProfile->update([
                 'url' => $newUrl,
                 'username' => $newUsername,
                 'password' => $newPassword,
+                'enabled' => true,
+                'provider_info' => null,
+                'provider_info_updated_at' => null,
             ]);
+
+            // Fetch the new account's info, which also re-applies the expiry check.
+            RefreshPlaylistProfiles::dispatch(profileId: $primaryProfile->id);
 
             Log::info('Synced primary profile credentials to playlist xtream_config', [
                 'playlist_id' => $playlist->id,

@@ -2,6 +2,8 @@
 
 use App\Jobs\DvrRetentionCleanup;
 use App\Jobs\SweepArrCacheFailback;
+use App\Models\Plugin;
+use App\Services\OptionalQueueSupervisors;
 use Illuminate\Console\Command;
 use Illuminate\Console\Scheduling\CallbackEvent;
 use Illuminate\Support\Facades\Artisan;
@@ -110,17 +112,37 @@ Schedule::command('model:prune')->daily();
 $inProcess('m3u-proxy:register-webhook')
     ->everyFiveMinutes();
 
+// Start the Horizon supervisors of optional features (DVR, SchedulesDirect, AIOStreams,
+// plugins, cached content) that Horizon left out at startup, once the feature is used
+// or a job is queued for it. See OptionalQueueSupervisors.
+$inProcess('app:start-optional-queue-supervisors')
+    ->everyMinute();
+
 // Refresh provider profile info (every 15 minutes)
 $inProcess('app:refresh-playlist-profiles')
     ->everyFifteenMinutes();
+
+// Notify playlist owners when Xtream subscriptions are nearing expiry
+$inProcess('app:check-subscription-expirations')
+    ->dailyAt('09:00');
 
 if (config('plugins.enabled', true)) {
     // Run scheduled plugin invocations. Kept as its own process: it loads plugin code to
     // ask each plugin what's due, and a plugin that exits or runs out of memory must not
     // take down schedule:run and skip the checks after it (e.g. the DVR scheduler tick).
+    // Only started when a plugin could have something due: most installs have no scheduled
+    // plugin, and the check is one indexed query instead of a process boot every minute. If
+    // the check itself fails, the command runs as before so the failure stays visible.
     Schedule::command('plugins:run-scheduled')
         ->everyMinute()
-        ->withoutOverlapping();
+        ->withoutOverlapping()
+        ->when(function (): bool {
+            try {
+                return Plugin::query()->runnableScheduled()->exists();
+            } catch (Throwable) {
+                return true;
+            }
+        });
 
     // Mark abandoned plugin runs stale so operators can resume them.
     $inProcess('plugins:recover-stale-runs')
@@ -154,6 +176,15 @@ if (config('proxy.proxy_integration_enabled', true)) {
         $inProcess('app:dvr-scheduler-tick')->everyMinute();
 
         // DVR retention cleanup — run hourly to enforce keepLast, age, and quota policies
-        Schedule::job(new DvrRetentionCleanup)->hourly()->withoutOverlapping();
+        // Only queued while DVR is in use, so an hourly no-op job doesn't start the DVR
+        // queue supervisor on installs that never use DVR. If the check fails, it's queued.
+        Schedule::job(new DvrRetentionCleanup)->hourly()->withoutOverlapping()
+            ->when(function (): bool {
+                try {
+                    return OptionalQueueSupervisors::dvrInUse();
+                } catch (Throwable) {
+                    return true;
+                }
+            });
     }
 }

@@ -67,6 +67,7 @@ use App\Support\ChannelNumber;
 use App\Support\DvrLibraryFallback;
 use App\Support\EpgProgrammeArtwork;
 use App\Support\EpisodeNumberParser;
+use App\Support\ReleaseDate;
 use App\Support\SeriesKey;
 use App\Support\TmdbRating;
 use Carbon\Carbon;
@@ -84,6 +85,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Redirect;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Spatie\Tags\Tag;
 use Symfony\Component\HttpFoundation\JsonResponse;
 
@@ -119,6 +121,17 @@ class XtreamApiController extends Controller
 
     /** A team's follow key: "{sport}/{league}:{team id}". */
     private const string SPORTS_TEAM_KEY_PATTERN = '/^([a-z0-9-]+\/[a-z0-9._-]+):([A-Za-z0-9-]+)$/';
+
+    /**
+     * AIOStreams lookups served over player_api.php, so a client only ever needs
+     * the Xtream paths a reverse proxy or auth gateway already lets through. The
+     * path-style /{username}/{password}/aiostreams/ routes stay for older clients.
+     */
+    private const AIOSTREAMS_ACTIONS = [
+        'get_aiostreams_catalog',
+        'get_aiostreams_meta',
+        'get_aiostreams_streams',
+    ];
 
     private const DVR_ACTIONS = [
         'get_dvr_recordings',
@@ -173,6 +186,8 @@ class XtreamApiController extends Controller
      * `added`, `category_id`, `category_ids`, `tv_archive`, `tv_archive_duration`, `custom_sid`, `thumbnail`, `direct_source`.
      * `direct_source` is always an empty string (kept for Xtream compatibility). Clients build playback URLs from `stream_id`, so upstream provider URLs and credentials are never exposed.
      * The `thumbnail` field contains the same value as `stream_icon`.
+     * `stream_type` is the channel's TVG Type override, else the provider's stream type from the last sync, when it is
+     * one of `live`, `created_live` or `radio_streams`; otherwise it is `live`.
      * `tv_archive_duration` is in days. It falls back to `dev.default_epg_catchup_days` (env `DEFAULT_EPG_CATCHUP_DAYS`,
      * default 7) when `tv_archive` is `1` but the actual retention window is unknown (catchup enabled with no known
      * duration), and is `0` when catchup is unavailable or disabled entirely.
@@ -765,14 +780,14 @@ class XtreamApiController extends Controller
                         // ("5.1") reports its major number here; tvg-id keeps the full one.
                         'num' => ChannelNumber::major($channelNo),
                         'name' => $channel->title_custom ?? $channel->title,
-                        'stream_type' => 'live',
+                        'stream_type' => $channel->resolveXtreamLiveStreamType(),
                         'stream_id' => $channel->id,
                         'stream_icon' => $streamIcon,
                         'epg_channel_id' => $tvgId,
                         'added' => (string) $channel->created_at->timestamp,
                         'category_id' => $channelCategoryId,
                         'category_ids' => [(int) $channelCategoryId],
-                        'tv_archive' => (! $disableCatchup && ($channel->catchup || $channel->shift)) ? 1 : 0,
+                        'tv_archive' => (! $disableCatchup && ($channel->supportsCatchup() || $channel->shift)) ? 1 : 0,
                         'tv_archive_duration' => $this->resolveTvArchiveDuration($channel, $disableCatchup),
                         'custom_sid' => $channel->stream_id_custom ?? '',
                         'thumbnail' => $streamIcon,
@@ -936,7 +951,7 @@ class XtreamApiController extends Controller
                         $channelCategoryId = XtreamCategoryService::channelStreamCategoryId($channel);
                     }
 
-                    $tmdb = $channel->info['tmdb_id'] ?? $channel->movie_data['tmdb_id'] ?? 0;
+                    $tmdb = $channel->getTmdbId() ?? 0;
                     $vodChannelNo = ChannelNumber::resolve(
                         $channel->channel,
                         $channel->channel_minor,
@@ -1137,7 +1152,7 @@ class XtreamApiController extends Controller
                         'cast' => $seriesItem->cast ?? '',
                         'director' => $seriesItem->director ?? '',
                         'genre' => $seriesItem->genre ?? '',
-                        'releaseDate' => $seriesItem->release_date ?? '',
+                        'releaseDate' => ReleaseDate::normalize($seriesItem->release_date) ?? '',
                         'last_modified' => (string) ($lastModified),
                         'rating' => (string) TmdbRating::suppressIfLowVotes(
                             $seriesItem->rating ?? 0,
@@ -1290,7 +1305,7 @@ class XtreamApiController extends Controller
                 'cast' => $seriesItem->cast ?? '',
                 'director' => $seriesItem->director ?? '',
                 'genre' => $seriesItem->genre ?? '',
-                'releaseDate' => $seriesItem->release_date ?? '',
+                'releaseDate' => ReleaseDate::normalize($seriesItem->release_date) ?? '',
                 'last_modified' => (string) $lastModified,
                 'rating' => (string) TmdbRating::suppressIfLowVotes(
                     $seriesItem->rating ?? 0,
@@ -1387,6 +1402,7 @@ class XtreamApiController extends Controller
                         $orderedEpisodes = $season->episodes->sortBy('episode_num');
                         foreach ($orderedEpisodes as $episode) {
                             $containerExtension = $episode->container_extension ?? 'mp4';
+                            $movieImage = null;
                             if ($episode->info['movie_image'] ?? false) {
                                 $movieImage = $playlist->enable_logo_proxy
                                     ? $this->proxyImageUrl($episode->info['movie_image'], ImageProfile::Poster)
@@ -1416,17 +1432,21 @@ class XtreamApiController extends Controller
                                 );
                             }
 
+                            if (array_key_exists('release_date', $episodeInfo)) {
+                                $episodeInfo['release_date'] = ReleaseDate::normalize($episodeInfo['release_date']);
+                            }
+
                             $seasonEpisodes[] = [
                                 'id' => (string) $episode->id,
                                 'episode_num' => $episode->episode_num,
                                 'title' => $episode->title ?? "Episode {$episode->episode_num}",
                                 'container_extension' => $containerExtension,
                                 'info' => array_merge($episodeInfo, [
-                                    'movie_image' => $movieImage ?? null,
-                                    'cover_big' => $coverBig ?? null,
+                                    'movie_image' => $movieImage,
+                                    'cover_big' => $coverBig ?? $movieImage,
                                     'plot' => $episode->plot ?? null,
                                 ]),
-                                'added' => $episode->added,
+                                'added' => (string) (($episode->added ?? $episode->created_at)?->timestamp ?? time()),
                                 'season' => $episode->season,
                                 'custom_sid' => $episode->custom_sid ?? '',
                                 'stream_id' => $episode->id,
@@ -1837,7 +1857,7 @@ class XtreamApiController extends Controller
                 'o_name' => $info['o_name'] ?? $channel->name,
                 'cover_big' => $cover,
                 'movie_image' => $movieImage,
-                'release_date' => $info['release_date'] ?? $channel->year,
+                'release_date' => ReleaseDate::normalize($info['release_date'] ?? null) ?? $channel->year,
                 'episode_run_time' => $info['episode_run_time'] ?? 0,
                 'youtube_trailer' => $info['youtube_trailer'] ?? null,
                 'director' => $info['director'] ?? '',
@@ -1866,7 +1886,7 @@ class XtreamApiController extends Controller
                     $info['rating'] ?? $channel->rating ?? '',
                     $info['vote_count'] ?? null
                 ),
-                'releasedate' => $info['releasedate'] ?? $channel->year,
+                'releasedate' => ReleaseDate::normalize($info['releasedate'] ?? $info['release_date'] ?? null) ?? $channel->year,
                 'subtitles' => $info['subtitles'] ?? [],
             ];
 
@@ -2152,7 +2172,7 @@ class XtreamApiController extends Controller
                         'start_timestamp' => (string) $startTime->timestamp,
                         'stop_timestamp' => (string) $endTime->timestamp,
                         'now_playing' => ($isCurrentProgramme && $isNowPlaying) ? 1 : 0,
-                        'has_archive' => (! $disableCatchup && $channel->catchup && $endTime->lt($now)) ? 1 : 0,
+                        'has_archive' => (! $disableCatchup && $channel->supportsCatchup() && $endTime->lt($now)) ? 1 : 0,
                     ] + $this->epgProgrammeArtwork($programme, $playlist);
                 }
             }
@@ -2180,7 +2200,7 @@ class XtreamApiController extends Controller
             $channels = $playlist->channels()
                 ->where('enabled', true)
                 ->whereIn('channels.id', $streamIds)
-                ->with('epgChannel')
+                ->with(['epgChannel', 'catchupChannel'])
                 ->get()
                 ->keyBy('id');
 
@@ -2344,6 +2364,8 @@ class XtreamApiController extends Controller
                 'toggle_sports_follow' => $this->toggleSportsFollow($request, $playlist, $authMethod, $username, $password),
                 'sync_sports_follows' => $this->syncSportsFollows($request, $playlist, $authMethod, $username, $password),
             };
+        } elseif (in_array($action, self::AIOSTREAMS_ACTIONS, true)) {
+            return $this->aiostreamsAction($request, $action, $playlist, $authMethod, $playlistAuth, $username, $password);
         } elseif (in_array($action, self::DVR_ACTIONS, true)) {
             $dvrPlaylist = $this->resolveDvrPlaylist($playlist);
 
@@ -2373,6 +2395,65 @@ class XtreamApiController extends Controller
         } else {
             return response()->json(['error' => 'Invalid action parameter'], 400);
         }
+    }
+
+    /**
+     * The AIOStreams lookups (`get_aiostreams_catalog`, `get_aiostreams_meta`,
+     * `get_aiostreams_streams`), answering exactly as the path-style
+     * /{username}/{password}/aiostreams/ routes do. The one difference is that
+     * stream candidates play from Xtream /movie/ and /series/ URLs rather than the
+     * signed /aiostreams-media/ route, so a client never needs a path outside the
+     * Xtream ones (see MediaServerProxyController::generateAioStreamsXtreamPlaybackUrls()).
+     *
+     * @param  Playlist|CustomPlaylist|MergedPlaylist|PlaylistAlias  $playlist
+     */
+    private function aiostreamsAction(Request $request, string $action, $playlist, string $authMethod, ?PlaylistAuth $playlistAuth, string $username, string $password): JsonResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'integration_id' => ['required', 'integer'],
+            'type' => ['required', 'string', 'regex:/^[A-Za-z0-9_-]+$/'],
+            'catalog_id' => [Rule::requiredIf($action === 'get_aiostreams_catalog'), 'string', 'regex:/^[^\/]+$/'],
+            'id' => [Rule::requiredIf($action !== 'get_aiostreams_catalog'), 'string', 'regex:/^[^\/]+$/'],
+            'skip' => ['nullable', 'integer', 'min:0'],
+            'search' => ['nullable', 'string', 'max:255'],
+            'genre' => ['nullable', 'string', 'max:255'],
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['error' => 'Invalid parameters', 'fields' => $validator->errors()->keys()], 422);
+        }
+
+        $integration = app(AIOStreamsAuthorizationService::class)
+            ->authorizedIntegration($playlist, $authMethod, $playlistAuth, (int) $request->input('integration_id'));
+        if (! $integration) {
+            return response()->json(['error' => 'Unauthorized'], 401);
+        }
+
+        $proxy = app(AIOStreamsProxyController::class);
+        $type = (string) $request->input('type');
+
+        return match ($action) {
+            'get_aiostreams_catalog' => $proxy->catalogResponse(
+                $integration,
+                $type,
+                (string) $request->input('catalog_id'),
+                (int) $request->input('skip', 0),
+                $request->filled('search') ? (string) $request->input('search') : null,
+                $request->filled('genre') ? (string) $request->input('genre') : null,
+            ),
+            'get_aiostreams_meta' => $proxy->metaResponse($integration, $playlist, $type, (string) $request->input('id')),
+            'get_aiostreams_streams' => $proxy->streamResponse(
+                $integration,
+                $type,
+                (string) $request->input('id'),
+                fn (array $rawUrlsByIndex): array => MediaServerProxyController::generateAioStreamsXtreamPlaybackUrls(
+                    $integration->id,
+                    $rawUrlsByIndex,
+                    $username,
+                    $password,
+                    $type,
+                ),
+            ),
+        };
     }
 
     /**
@@ -2983,7 +3064,7 @@ class XtreamApiController extends Controller
                     'start_timestamp' => (string) $startTime->timestamp,
                     'stop_timestamp' => (string) $endTime->timestamp,
                     'now_playing' => ($isCurrentProgramme && $isNowPlaying) ? 1 : 0,
-                    'has_archive' => (! $disableCatchup && $channel->catchup && $endTime->lt($now)) ? 1 : 0,
+                    'has_archive' => (! $disableCatchup && $channel->supportsCatchup() && $endTime->lt($now)) ? 1 : 0,
                 ] + $this->epgProgrammeArtwork($programme, $playlist);
                 $count++;
             }
@@ -3121,7 +3202,7 @@ class XtreamApiController extends Controller
                 'start_timestamp' => (string) $startTime->timestamp,
                 'stop_timestamp' => (string) $endTime->timestamp,
                 'now_playing' => ($isCurrentProgramme && $isNowPlaying) ? 1 : 0,
-                'has_archive' => (! $disableCatchup && $channel->catchup && $endTime->lt($now)) ? 1 : 0,
+                'has_archive' => (! $disableCatchup && $channel->supportsCatchup() && $endTime->lt($now)) ? 1 : 0,
             ];
             if ($includeDetails) {
                 $listing += $this->epgProgrammeDetails($programme, $playlist);
@@ -3483,6 +3564,13 @@ class XtreamApiController extends Controller
                 ]);
             }
         } else {
+            // DVR playback resumes against the recording's own id; make sure it
+            // is one this credential can list (same scope as get_dvr_recordings).
+            if ($contentType === 'dvr_recording'
+                && ! $this->canReachDvrRecording($playlist, $streamId, $this->resolvePlaylistAuth($authMethod, $username, $password))) {
+                return response()->json(['error' => 'Recording not found'], 404);
+            }
+
             $progress = ViewerWatchProgress::updateOrCreate(
                 [
                     'playlist_viewer_id' => $viewer->id,
@@ -3499,17 +3587,21 @@ class XtreamApiController extends Controller
                 ])
             );
 
-            // Capture the stable catalog identity (same as the /api/watch-progress
-            // write path) so WatchProgressLinker can relink this row if stream_id
-            // later goes stale (e.g. a media-server library flush), instead of
-            // leaving a fresh row permanently unrecoverable.
-            app(WatchProgressLinker::class)->backfillTmdbId($progress);
+            // These two resolve the row against Channel/Episode/VOD metadata;
+            // a DVR recording has none of those, so don't run them for it.
+            if ($contentType !== 'dvr_recording') {
+                // Capture the stable catalog identity (same as the /api/watch-progress
+                // write path) so WatchProgressLinker can relink this row if stream_id
+                // later goes stale (e.g. a media-server library flush), instead of
+                // leaving a fresh row permanently unrecoverable.
+                app(WatchProgressLinker::class)->backfillTmdbId($progress);
 
-            app(WatchHistoryScrobbler::class)->queue(
-                $progress,
-                $viewer->playlist_auth_id,
-                WatchHistoryScrobbler::parseClientProviders($request->input('client_scrobblers')),
-            );
+                app(WatchHistoryScrobbler::class)->queue(
+                    $progress,
+                    $viewer->playlist_auth_id,
+                    WatchHistoryScrobbler::parseClientProviders($request->input('client_scrobblers')),
+                );
+            }
         }
 
         return response()->json($progress);
@@ -3552,7 +3644,7 @@ class XtreamApiController extends Controller
             return response()->json(['error' => 'Viewer not found'], 404);
         }
 
-        $type = $request->input('type'); // 'live', 'vod', 'episode', or null for all
+        $type = $request->input('type'); // 'live', 'vod', 'episode', 'dvr_recording', or null for all but DVR
         $limit = min((int) $request->input('limit', 20), 100);
 
         // Opt-in: clients that understand synthetic "up next" episode entries pass
@@ -3565,8 +3657,12 @@ class XtreamApiController extends Controller
             ->orderByDesc('last_watched_at')
             ->with(['channel', 'episode.series']);
 
-        if ($type && in_array($type, ['live', 'vod', 'episode'])) {
+        if (in_array($type, ['live', 'vod', 'episode', 'dvr_recording'], true)) {
             $query->where('content_type', $type);
+        } else {
+            // DVR recordings resume from the DVR screen. Their stream_id is a recording
+            // id, which clients that don't know the type would take for a VOD id.
+            $query->where('content_type', '!=', 'dvr_recording');
         }
 
         // Fetch a bounded candidate window larger than $limit, not just $limit rows:
@@ -3662,7 +3758,7 @@ class XtreamApiController extends Controller
                 $data['year'] = $progress->year;
                 $data['aio_item_id'] = $progress->aio_item_id;
                 $data['aio_integration_id'] = $progress->aio_integration_id;
-            } else {
+            } elseif ($progress->content_type !== 'dvr_recording') {
                 // live
                 $channel = $progress->channel;
 
@@ -4388,12 +4484,14 @@ class XtreamApiController extends Controller
             return 0;
         }
 
-        if (! $channel->catchup && ! $channel->shift) {
+        if (! $channel->supportsCatchup() && ! $channel->shift) {
             return 0;
         }
 
-        if ($channel->shift) {
-            return (int) ceil($channel->shift / 24);
+        // Its own archive window, else a linked catchup channel's (#1661)
+        $shiftHours = $channel->catchupShiftHours();
+        if ($shiftHours) {
+            return (int) ceil($shiftHours / 24);
         }
 
         return (int) config('dev.default_epg_catchup_days', 7);
@@ -4424,7 +4522,7 @@ class XtreamApiController extends Controller
      * Build the AIOStreams payload for the auth response.
      * Returns an array of integration configs with their catalog lists.
      *
-     * @return array<int, array{id: int, name: string, catalogs: array<int, array{id: string, type: string, name: string}>}>
+     * @return array<int, array{id: int, name: string, logo: ?string, catalogs: array<int, array{id: string, type: string, name: string}>, actions: array{catalog: string, meta: string, streams: string}}>
      */
     private function resolveAIOStreamsData($playlist, array $features): array
     {
@@ -4449,6 +4547,15 @@ class XtreamApiController extends Controller
                 'name' => $integration->name,
                 'logo' => $integration->aiostreams_logo,
                 'catalogs' => $this->filterAIOStreamsCatalogs($integration),
+                // player_api.php actions for catalog/meta/streams lookups. Clients
+                // that find these use them in place of the path-style
+                // /{username}/{password}/aiostreams/ routes, which an auth gateway
+                // in front of the server may not let through.
+                'actions' => [
+                    'catalog' => 'get_aiostreams_catalog',
+                    'meta' => 'get_aiostreams_meta',
+                    'streams' => 'get_aiostreams_streams',
+                ],
             ],
         ];
     }
@@ -4681,6 +4788,24 @@ class XtreamApiController extends Controller
     private function resolveDvrSettingIds($playlist): array
     {
         return DvrAccessScope::settingIdsForPlaylist($playlist);
+    }
+
+    /**
+     * Whether a recording is visible to this credential: on a DVR setting the
+     * (alias-resolved) playlist can use and, for a playlist_auth login, recorded
+     * under that login. Mirrors the get_dvr_recordings / get_dvr_recording scope.
+     */
+    private function canReachDvrRecording($playlist, int $recordingId, ?PlaylistAuth $playlistAuth): bool
+    {
+        $dvrPlaylist = $this->resolveDvrPlaylist($playlist);
+        $dvrSettingIds = $dvrPlaylist ? $this->resolveDvrSettingIds($dvrPlaylist) : [];
+
+        return $dvrSettingIds !== []
+            && DvrRecording::query()
+                ->whereIn('dvr_setting_id', $dvrSettingIds)
+                ->whereKey($recordingId)
+                ->when($playlistAuth, fn ($query) => $query->where('playlist_auth_id', $playlistAuth->id))
+                ->exists();
     }
 
     private function resolveDvrSettingForWrite($playlist, ?int $channelId = null): ?DvrSetting
@@ -5712,6 +5837,10 @@ class XtreamApiController extends Controller
     {
         $isRecording = $recording->status === DvrRecordingStatus::Recording;
         $isCompleted = $recording->status === DvrRecordingStatus::Completed;
+        // Recording keeps the historical always-emit live_url behavior; past
+        // that, the window stays playable through post_processing until the
+        // proxy broadcast is cleaned up (no dead zone between stop and completed).
+        $hasLivePlaylist = $isRecording || $recording->servesLivePlaylist();
 
         $format = $isCompleted
             ? ($recording->dvrSetting?->dvr_output_format ?? 'mp4')
@@ -5725,14 +5854,24 @@ class XtreamApiController extends Controller
             ? "{$baseUrl}/dvr/{$username}/{$password}/{$recording->uuid}.{$format}"
             : null;
 
-        $liveUrl = $isRecording
+        $liveUrl = $hasLivePlaylist
             ? "{$baseUrl}/dvr/{$username}/{$password}/{$recording->uuid}/live.m3u8"
             : null;
 
         $edlUrl = $this->dvrEdlUrl($recording, $username, $password);
         $hasEdl = $edlUrl !== null;
 
+        // Seconds recorded so far while the window is still growing, so the
+        // client can show a duration even when the player reports none for a
+        // dynamic HLS timeline.
+        $elapsedSeconds = null;
+        if ($hasLivePlaylist && $recording->actual_start !== null) {
+            $end = $recording->actual_end ?? now();
+            $elapsedSeconds = max(0, $end->getTimestamp() - $recording->actual_start->getTimestamp());
+        }
+
         $data = [
+            'id' => $recording->id,
             'uuid' => $recording->uuid,
             'title' => $recording->title,
             'subtitle' => $recording->subtitle,
@@ -5746,6 +5885,7 @@ class XtreamApiController extends Controller
             'actual_start' => $recording->actual_start?->toIso8601String(),
             'actual_end' => $recording->actual_end?->toIso8601String(),
             'duration_seconds' => $recording->duration_seconds,
+            'elapsed_seconds' => $elapsedSeconds,
             'file_size_bytes' => $recording->file_size_bytes,
             'season' => $recording->season,
             'episode' => $recording->episode,

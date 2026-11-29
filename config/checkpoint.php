@@ -100,9 +100,19 @@ return [
             'symfony/html-sanitizer',
             'symfony/routing',
             'symfony/yaml',
+            // v8.1.12 was the security patch for CVE-2026-133751 and CVE-2026-133755
+            // (require_tls bypass and STARTTLS reply injection by a man in the middle)
+            'symfony/mailer',
             // ── Well-known, widely-audited ecosystem packages ────────────────
             'league/flysystem',
             'vlucas/phpdotenv',
+            // 5.7.0 hardens signer/parser handling and deprecates LooseValidAt
+            // (tokens without "exp" never expire, CWE-613); diff reviewed in Vet
+            'lcobucci/jwt',
+            // 1.2.7 only changes docs and build files (CHANGELOG, Makefile, AGENTS.md); diff reviewed in Vet
+            'halaxa/json-machine',
+            // dev-main 2132469 only bumps postcss in the package's own package.json; diff reviewed in Vet
+            'shuvroroy/filament-spatie-laravel-backup',
             // ── Dev tooling — phpstan, rector, pest ──────────────────────────
             'phpstan/phpdoc-parser',
             'pestphp/pest',
@@ -435,6 +445,17 @@ return [
         // ['html_input' => 'strip'], so only CommonMark-generated HTML is emitted.
         'de53226d18d1',
 
+        // resources/views/vendor/mail/html/{layout,message}.blade.php: stock
+        // Laravel mail templates (published unchanged apart from styling).
+        // $head/$header/$subcopy/$footer are component slots holding HTML the
+        // mail components already rendered; the content that reaches them
+        // (mail/alert, mail/post_process, mail/smtp_test) is escaped with {{ }}.
+        'bab84a53bda7',
+        '93f37a90313f',
+        '36900666b825',
+        '05404b984556',
+        '56a903076fc3',
+
         // ── Environment (local dev / CI) ─────────────────────────────────────
         // APP_DEBUG=true, APP_ENV=local, SESSION_SECURE_COOKIE off — expected
         // in local development. CI uses .env.example which sets production
@@ -547,6 +568,26 @@ return [
         // MigrateProvider/ProviderMigrationPlanner (never from request input).
         // Same Model::unguard() convention as every model above.
         '102808485cb2', // ProviderMigrationPlanRow
+
+        // AIOStreams match profiles - written only through the user-scoped
+        // AioStreamsMatchProfileResource form (user_id set server-side on create).
+        // Same Model::unguard() convention as every model above.
+        '68cc8f0b9b9a', // AioStreamsMatchProfile
+
+        // ── NPM CVE Audit ────────────────────────────────────────────────────
+        // GHSA-fc5q-39xc-vjpf (picomatch <= 4.0.7 ReDoS via single-branch
+        // repeated extglobs). Dev/build-time only: reached through vite,
+        // laravel-vite-plugin and sass's @parcel/watcher, never shipped to
+        // production, and glob patterns are never attacker-controlled.
+        // No patched picomatch exists yet (fix PRs open upstream as of
+        // 2026-11-18). Remove these once a fixed picomatch is released.
+        '1aaf6bf7a389', // @parcel/watcher
+        'c2a87121a67e', // fdir
+        '5b07dfde6c7e', // laravel-vite-plugin
+        'c4f94ad19741', // picomatch
+        '42d1222d2ac9', // tinyglobby
+        'fc09beb30b93', // vite
+        '67bfa2e4a2bb', // vite-plugin-full-reload
     ],
 
     /*

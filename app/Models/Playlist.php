@@ -71,6 +71,8 @@ class Playlist extends Model
         'sort_by_channel_number' => 'boolean',
         'auto_fetch_series_metadata' => 'boolean',
         'auto_sync_series_stream_files' => 'boolean',
+        'preserve_series_metadata' => 'boolean',
+        'preserve_vod_metadata' => 'boolean',
         'auto_merge_channels_enabled' => 'boolean',
         'auto_merge_deactivate_failover' => 'boolean',
         'auto_merge_config' => 'array',
@@ -101,6 +103,10 @@ class Playlist extends Model
         'profiles_enabled' => 'boolean',
         'bypass_provider_limits' => 'boolean',
         'enable_provider_affinity' => 'boolean',
+        'profiles_redirect' => 'boolean',
+        'profiles_redirect_poll_provider' => 'boolean',
+        'profiles_redirect_cache_seconds' => 'integer',
+        'profiles_redirect_hold_seconds' => 'integer',
         'is_network_playlist' => 'boolean',
         'status' => Status::class,
         'id_channel_by' => PlaylistChannelId::class,
@@ -501,6 +507,36 @@ class Playlist extends Model
         return $this->profiles()->where('enabled', true)->orderBy('priority');
     }
 
+    /**
+     * Whether pooled provider profiles hand players a redirect to the selected
+     * account's provider URL instead of proxying the stream (see
+     * ProviderProfileRedirectService).
+     */
+    public function usesProfileRedirect(): bool
+    {
+        return (bool) $this->profiles_enabled && (bool) $this->profiles_redirect;
+    }
+
+    /**
+     * Whether pooled provider profiles require streams to go through m3u-proxy
+     * (profiles enabled, not in Redirect mode).
+     */
+    public function poolsProfilesThroughProxy(): bool
+    {
+        return (bool) $this->profiles_enabled && ! $this->profiles_redirect;
+    }
+
+    /**
+     * Whether Redirect mode can count connections by polling the provider. Only
+     * Xtream accounts expose active_cons; M3U accounts always count locally.
+     */
+    public function pollsProviderForProfileRedirect(): bool
+    {
+        return $this->usesProfileRedirect()
+            && (bool) $this->xtream
+            && (bool) $this->profiles_redirect_poll_provider;
+    }
+
     public function primaryProfile(): ?PlaylistProfile
     {
         return $this->profiles()->where('is_primary', true)->first();
@@ -549,6 +585,25 @@ class Playlist extends Model
                 return $value;
             }
         );
+    }
+
+    /**
+     * Get the provider base URL used to configure credential swapping on an alias.
+     *
+     * Xtream imports store the URL explicitly. M3U imports take it from one of their
+     * stream URLs, since that is what the alias matches against, and only when the
+     * stream URL is Xtream-shaped (the only shape whose credentials can be swapped).
+     */
+    public function getProviderUrlForAlias(): ?string
+    {
+        $xtreamUrl = $this->xtream_config['url'] ?? null;
+        if (filled($xtreamUrl)) {
+            return rtrim($xtreamUrl, '/');
+        }
+
+        $streamUrl = $this->channels()->whereNotNull('url')->value('url');
+
+        return $streamUrl ? PlaylistAlias::parseXtreamStreamUrl($streamUrl)['url'] ?? null : null;
     }
 
     /**
