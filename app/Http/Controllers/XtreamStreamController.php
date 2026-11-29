@@ -12,13 +12,17 @@ use App\Models\Network;
 use App\Models\Playlist;
 use App\Models\PlaylistAlias;
 use App\Models\PlaylistAuth;
+use App\Services\AIOStreamsAuthorizationService;
 use App\Services\CachedContentDispatchService;
 use App\Services\MediaSourcePreferenceService;
 use App\Services\PlaylistCredentialResolver;
 use App\Services\PlaylistService;
 use App\Services\PlaylistUrlService;
+use App\Services\ProfileService;
+use App\Services\ProviderProfileRedirectService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -274,7 +278,7 @@ class XtreamStreamController extends Controller
                 channelEnableProxy: (bool) $channel->enable_proxy,
                 playlistEnableProxy: (bool) $playlist->enable_proxy,
                 requestProxyFlag: $request->input('proxy') === 'true',
-                sourcePlaylistProfilesEnabled: $channel->playlist instanceof Playlist && $channel->playlist->profiles_enabled,
+                sourcePlaylistProfilesEnabled: $channel->playlist instanceof Playlist && $channel->playlist->poolsProfilesThroughProxy(),
                 userCanUseProxy: $playlist->user->canUseProxy(),
             );
 
@@ -296,8 +300,12 @@ class XtreamStreamController extends Controller
                     'uuid' => $playlist->uuid,
                 ]);
             } else {
-                // Get the base stream URL
-                $streamUrl = PlaylistUrlService::getChannelUrl($streamChannel, $playlist);
+                // Get the base stream URL (from the assigned account in Redirect-mode provider profiles)
+                $streamUrl = $this->resolveProfileRedirectUrl($request, $username, $playlist, $streamChannel)
+                    ?? PlaylistUrlService::getChannelUrl($streamChannel, $playlist);
+                if ($streamUrl instanceof JsonResponse) {
+                    return $streamUrl;
+                }
                 if ($isTimeshiftRequest) {
                     // Timeshift stream request: TiviMate/M3U utc+lutc (UNIX epochs), or Xtream
                     // timeshift_duration (minutes) + timeshift_date (YYYY-MM-DD:HH-MM-SS)
@@ -317,6 +325,10 @@ class XtreamStreamController extends Controller
      */
     public function handleVod(Request $request, string $username, string $password, string $streamId, ?string $format = null)
     {
+        if (str_starts_with($streamId, 'aio-')) {
+            return $this->handleAioStreamsPlayback($request, $username, $password, $streamId);
+        }
+
         // Validate that streamId is numeric to prevent database errors
         if (! is_numeric($streamId)) {
             return response()->json(['error' => 'Invalid stream ID'], 400);
@@ -336,7 +348,7 @@ class XtreamStreamController extends Controller
                 channelEnableProxy: (bool) $channel->enable_proxy,
                 playlistEnableProxy: (bool) $playlist->enable_proxy,
                 requestProxyFlag: $request->input('proxy') === 'true',
-                sourcePlaylistProfilesEnabled: $channel->playlist instanceof Playlist && $channel->playlist->profiles_enabled,
+                sourcePlaylistProfilesEnabled: $channel->playlist instanceof Playlist && $channel->playlist->poolsProfilesThroughProxy(),
                 userCanUseProxy: $playlist->user->canUseProxy(),
             );
 
@@ -367,7 +379,13 @@ class XtreamStreamController extends Controller
                     $playlist = $media->getEffectivePlaylist();
                 }
 
-                return Redirect::to($this->applyMediaFlowProxy(PlaylistUrlService::getChannelUrl($channel, $playlist)));
+                $streamUrl = $this->resolveProfileRedirectUrl($request, $username, $playlist, $channel)
+                    ?? PlaylistUrlService::getChannelUrl($channel, $playlist);
+                if ($streamUrl instanceof JsonResponse) {
+                    return $streamUrl;
+                }
+
+                return Redirect::to($this->applyMediaFlowProxy($streamUrl));
             }
         }
 
@@ -379,6 +397,10 @@ class XtreamStreamController extends Controller
      */
     public function handleSeries(Request $request, string $username, string $password, string|int $streamId, ?string $format = null)
     {
+        if (is_string($streamId) && str_starts_with($streamId, 'aio-')) {
+            return $this->handleAioStreamsPlayback($request, $username, $password, $streamId);
+        }
+
         // Validate that streamId is numeric to prevent database errors
         if (! is_numeric($streamId)) {
             return response()->json(['error' => 'Invalid stream ID'], 400);
@@ -415,11 +437,43 @@ class XtreamStreamController extends Controller
                     $playlist = $media->playlist;
                 }
 
-                return Redirect::to($this->applyMediaFlowProxy(PlaylistUrlService::getEpisodeUrl($episode, $playlist)));
+                $streamUrl = $this->resolveProfileRedirectUrl($request, $username, $playlist, $episode)
+                    ?? PlaylistUrlService::getEpisodeUrl($episode, $playlist);
+                if ($streamUrl instanceof JsonResponse) {
+                    return $streamUrl;
+                }
+
+                return Redirect::to($this->applyMediaFlowProxy($streamUrl));
             }
         }
 
         return response()->json(['error' => 'Unauthorized or stream not found'], 403);
+    }
+
+    /**
+     * Play an AIOStreams stream candidate handed out by player_api.php's
+     * get_aiostreams_streams action (see
+     * MediaServerProxyController::generateAioStreamsXtreamPlaybackUrls()). Every
+     * request, Range requests included, re-checks that the credentials may still
+     * use the integration the token belongs to, so disabling a viewer or
+     * unassigning the integration stops playback at once.
+     */
+    private function handleAioStreamsPlayback(Request $request, string $username, string $password, string $streamId)
+    {
+        $parsed = MediaServerProxyController::parseAioStreamsXtreamStreamId($streamId);
+        if (! $parsed) {
+            return response()->json(['error' => 'Invalid stream ID'], 400);
+        }
+
+        [$integrationId, $token] = $parsed;
+
+        $integration = app(AIOStreamsAuthorizationService::class)
+            ->authorizedIntegrationForCredentials($username, $password, $integrationId);
+        if (! $integration) {
+            return response()->json(['error' => 'Unauthorized'], 401);
+        }
+
+        return app(MediaServerProxyController::class)->streamAioStreamsLiveToken($request, $integration->id, $token);
     }
 
     /**
@@ -499,19 +553,59 @@ class XtreamStreamController extends Controller
                 'uuid' => $playlist->uuid,
             ]);
         } else {
-            $streamUrl = PlaylistUrlService::getChannelUrl($timeshiftChannel, $playlist);
+            $streamUrl = $this->resolveProfileRedirectUrl($request, $username, $playlist, $timeshiftChannel)
+                ?? PlaylistUrlService::getChannelUrl($timeshiftChannel, $playlist);
+            if ($streamUrl instanceof JsonResponse) {
+                return $streamUrl;
+            }
 
             return $this->timeshiftRedirect(PlaylistService::generateTimeshiftUrl($request, $streamUrl, $playlist, $timeshiftChannel));
         }
     }
 
     /**
-     * The channel to serve catchup from: the requested one, or when it doesn't support catchup,
-     * its first failover that does. This allows an HD primary (no catchup) to fall back to a
-     * lower-res failover for timeshift.
+     * Redirect-mode provider profiles: the provider URL for the account assigned to
+     * this client, a 503 response when every account is busy, or null when the
+     * item's playlist does not use Redirect mode (the caller keeps its usual URL).
+     */
+    private function resolveProfileRedirectUrl(Request $request, string $username, $playlist, Channel|Episode $item): string|JsonResponse|null
+    {
+        $redirectService = app(ProviderProfileRedirectService::class);
+        $sourcePlaylist = $redirectService->resolveRedirectPlaylist($playlist, $item);
+
+        if (! $sourcePlaylist) {
+            return null;
+        }
+
+        $streamUrl = $redirectService->resolveStreamUrl(
+            $sourcePlaylist,
+            $playlist,
+            $item,
+            ProfileService::buildClientIdentifier($request->ip(), $username),
+        );
+
+        if ($streamUrl === null || $streamUrl === '') {
+            return response()->json([
+                'error' => 'All provider profiles have reached their maximum stream limit. Please try again later.',
+            ], 503);
+        }
+
+        return $streamUrl;
+    }
+
+    /**
+     * The channel to serve catchup from: its linked catchup channel when one is set and usable
+     * (#1661), else the requested one, or when it doesn't support catchup, its first failover
+     * that does. This allows an HD primary (no catchup) to fall back to a lower-res channel for
+     * timeshift without changing its live playback.
      */
     private function resolveCatchupChannel(Channel $channel): Channel
     {
+        $linkedChannel = $channel->linkedCatchupChannel();
+        if ($linkedChannel) {
+            return $linkedChannel;
+        }
+
         if ($channel->catchup && $channel->catchup != 0) {
             return $channel;
         }
@@ -586,7 +680,7 @@ class XtreamStreamController extends Controller
             return null;
         }
 
-        return Redirect::to(route('cached-content.stream', [
+        return Redirect::to(PlaylistUrlService::credentialRoute('cached-content.stream', [
             'username' => $username,
             'password' => $password,
             'uuid' => $cached->uuid,

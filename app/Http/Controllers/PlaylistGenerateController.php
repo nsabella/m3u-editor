@@ -114,6 +114,9 @@ class PlaylistGenerateController extends Controller
                 echo "#EXTM3U x-tvg-url=\"$epgUrl\" \n";
                 $numberSequence = new ChannelNumberSequence($playlist);
                 $idChannelBy = $playlist->id_channel_by;
+                $formatUrl = $playlist instanceof PlaylistAlias
+                    ? $playlist->formatM3uUrl(...)
+                    : fn (string $url): string => $url;
                 // Memoized by playlist_id so a batch of channels sharing the same source
                 // playlist (the common case) only resolves it once rather than per row.
                 $sourcePlaylistCache = [];
@@ -135,7 +138,8 @@ class PlaylistGenerateController extends Controller
                     $isCustomContext = ($type === 'custom') || ($type === 'alias' && ! empty($playlist->custom_playlist_id));
 
                     $channelNo = $channel->resolveChannelNumber($isCustomContext);
-                    $timeshift = $channel->shift ?? 0;
+                    $timeshift = $channel->catchupShiftHours();
+                    $hasLinkedCatchup = $channel->hasLinkedCatchup();
                     $stationId = $channel->station_id ?? '';
                     $epgShift = $channel->tvg_shift ?? 0;
                     $group = $channel->group ?? '';
@@ -196,7 +200,9 @@ class PlaylistGenerateController extends Controller
                     // This way we can perform additional stream analysis, check for stream limits, etc.
                     // When disabled, will return the raw URL from the channel (or the proxyfied URL if proxy enabled)
                     $useInternalXtreamFormat = ! ((config('app.disable_m3u_xtream_format') ?? false) || $playlist->disable_m3u_xtream_format);
-                    if ($useInternalXtreamFormat) {
+                    // Redirect-mode provider profiles pick the account when the player asks
+                    // for the stream, so the player must come through our endpoint.
+                    if ($useInternalXtreamFormat || ($channelSourcePlaylist?->usesProfileRedirect() ?? false)) {
                         $urlPath = 'live';
                         if ($channel->is_vod) {
                             $urlPath = 'movie';
@@ -238,7 +244,9 @@ class PlaylistGenerateController extends Controller
                         // epochs) on the live URL: the one catchup form Kodi, TiviMate and
                         // IPTVnator all fill in the same way. The live endpoint turns it into the
                         // provider's own catchup URL. As a complete URL, its mode is "default".
-                        if (($channelProxyEnabled || $useInternalXtreamFormat) && $channel->catchup) {
+                        // A linked catchup channel (#1661) always uses our endpoint, even with
+                        // raw provider URLs: only m3u-editor can resolve the linked channel.
+                        if ($hasLinkedCatchup || (($channelProxyEnabled || $useInternalXtreamFormat) && $channel->catchup)) {
                             $catchupExt = $catchupExtension ?: 'ts';
                             $catchupSource = "{$baseUrl}/live/{$username}/{$password}/{$channel->id}.{$catchupExt}?utc={utc}&lutc={lutc}";
                             $extInf .= " catchup=\"default\" catchup-source=\"{$catchupSource}\"";
@@ -267,16 +275,7 @@ class PlaylistGenerateController extends Controller
 
                     // Output TVG type if enabled
                     if ($tvgTypeoutputEnabled) {
-                        $channelType = 'live'; // default for Live content
-
-                        // Channel specific tvg-type takes precedence, otherwise fallback to basic live/vod categorization
-                        if ($channel->tvg_type) {
-                            $channelType = $channel->tvg_type;
-                        } elseif ($channel->is_vod) {
-                            $channelType = 'movies'; // default for VOD
-                        }
-
-                        $extInf .= " tvg-type=\"{$channelType}\"";
+                        $extInf .= " tvg-type=\"{$channel->resolveM3uTvgType()}\"";
                     }
                     $tmdbId = $channel->tmdb_id ?: ($channel->info['tmdb_id'] ?? $channel->movie_data['tmdb_id'] ?? null);
                     if ($tmdbId) {
@@ -294,7 +293,7 @@ class PlaylistGenerateController extends Controller
                             echo "#KODIPROP:{$kodidrop['key']}={$kodidrop['value']}\n";
                         }
                     }
-                    echo $url."\n";
+                    echo $formatUrl($url)."\n";
                 }
 
                 // If the playlist includes series in M3U, include the series episodes
@@ -396,7 +395,7 @@ class PlaylistGenerateController extends Controller
                             }
                             $extInf .= " tvg-chno=\"$channelNo\" tvg-id=\"$tvgId\" tvg-name=\"$name\" tvg-logo=\"$icon\" group-title=\"$group\"";
                             echo "$extInf,".$title."\n";
-                            echo $url."\n";
+                            echo $formatUrl($url)."\n";
                         }
                     }
                 }
@@ -587,7 +586,8 @@ class PlaylistGenerateController extends Controller
                 // Format the URL in Xtream Codes format if not disabled
                 // This way we can perform additional stream analysis, check for stream limits, etc.
                 // When disabled, will return the raw URL from the channel (or the proxyfied URL if proxy enabled)
-                if ($useInternalXtreamFormat) {
+                // Redirect-mode provider profiles need the player to come through our endpoint.
+                if ($useInternalXtreamFormat || ($channelSourcePlaylist?->usesProfileRedirect() ?? false)) {
                     $urlPath = 'live';
                     if ($channel->is_vod) {
                         $urlPath = 'movie';
@@ -740,7 +740,7 @@ class PlaylistGenerateController extends Controller
         $sourcePlaylistId = $channel->playlist_id;
         if ($sourcePlaylistId !== null) {
             if (! array_key_exists($sourcePlaylistId, $sourcePlaylistCache)) {
-                $sourcePlaylistCache[$sourcePlaylistId] = Playlist::find($sourcePlaylistId, ['id', 'xtream', 'profiles_enabled', 'xtream_config']);
+                $sourcePlaylistCache[$sourcePlaylistId] = Playlist::find($sourcePlaylistId, ['id', 'xtream', 'profiles_enabled', 'profiles_redirect', 'xtream_config']);
             }
             $channelSourcePlaylist = $sourcePlaylistCache[$sourcePlaylistId];
         } else {
@@ -751,7 +751,7 @@ class PlaylistGenerateController extends Controller
             channelEnableProxy: (bool) $channel->enable_proxy,
             playlistEnableProxy: $proxyEnabled,
             requestProxyFlag: false,
-            sourcePlaylistProfilesEnabled: $channelSourcePlaylist->profiles_enabled ?? false,
+            sourcePlaylistProfilesEnabled: $channelSourcePlaylist?->poolsProfilesThroughProxy() ?? false,
             userCanUseProxy: $playlist->user->canUseProxy(),
         );
 
@@ -810,6 +810,15 @@ class PlaylistGenerateController extends Controller
             ->selectRaw('parent_groups.id as merged_group_id')
             ->selectRaw('COALESCE(parent_groups.sort_order, groups.sort_order) as group_sort_order')
             ->selectRaw('groups.aed_profile_id as group_aed_profile_id');
+
+        // A usable linked catchup channel (#1661, see Channel::linkedCatchupChannel()),
+        // selected so streamed output can advertise its catchup without a query per row.
+        // A NULL linked_catchup means no link, or one that can't be used. Primary key
+        // subqueries rather than a self-join, so callers' unqualified channel columns
+        // (e.g. group_id) don't become ambiguous.
+        $linkedCatchupSubquery = '(SELECT linked.%s FROM channels linked WHERE linked.id = channels.catchup_channel_id AND linked.id != channels.id AND linked.user_id = channels.user_id AND linked.is_vod = ? AND channels.is_vod = ?)';
+        $query->selectRaw(sprintf($linkedCatchupSubquery, 'catchup').' as linked_catchup', [false, false])
+            ->selectRaw(sprintf($linkedCatchupSubquery, 'shift').' as linked_catchup_shift', [false, false]);
 
         // Join EPG channel data to avoid N+1 queries and select common fields
         $query->leftJoin('epg_channels', 'channels.epg_channel_id', '=', 'epg_channels.id')

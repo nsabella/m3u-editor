@@ -44,7 +44,12 @@ class Backups extends BaseBackups
         return null;
     }
 
-    protected function getActions(): array
+    /**
+     * Overrides the plugin page's own header actions (since its 2026-11-26 commit it
+     * defines getHeaderActions() directly, so the deprecated getActions() hook is
+     * never reached).
+     */
+    protected function getHeaderActions(): array
     {
         $data = [];
         foreach (FilamentSpatieLaravelBackup::getDisks() as $disk) {
@@ -139,6 +144,16 @@ class Backups extends BaseBackups
     public function getHeading(): string|Htmlable
     {
         return __('Manage Backups');
+    }
+
+    /**
+     * The base page resolves its cluster through the plugin instance, which
+     * needs a registered panel. Filament calls getCluster() while discovering
+     * pages, before any panel exists, so answer it statically here.
+     */
+    public static function getCluster(): ?string
+    {
+        return null;
     }
 
     public static function getNavigationGroup(): ?string

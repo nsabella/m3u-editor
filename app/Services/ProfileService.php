@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Jobs\RefreshPlaylistProfiles;
 use App\Models\Playlist;
 use App\Models\PlaylistProfile;
 use Illuminate\Contracts\Cache\LockTimeoutException;
@@ -279,12 +280,25 @@ class ProfileService
         // count that's a few milliseconds stale is fine because the reservation set
         // (checked inside the lock via countPendingReservations()) is what actually
         // prevents concurrent requests from over-allocating a slot.
-        $profileIds = $playlist->enabledProfiles()
-            ->when($excludeProfileId, fn ($query) => $query->where('id', '!=', $excludeProfileId))
-            ->pluck('id')
-            ->map(fn ($id) => (string) $id)
-            ->all();
-        $proxyCounts = M3uProxyService::getActiveStreamsCountsBatch('provider_profile_id', $profileIds);
+        $candidateProfiles = $playlist->enabledProfiles()
+            ->when($excludeProfileId, fn ($query) => $query->where('id', '!=', $excludeProfileId));
+
+        $redirectService = null;
+
+        if ($playlist->usesProfileRedirect()) {
+            // Redirect mode: redirected streams never reach m3u-proxy, so the proxy's
+            // own counts would miss them. Use the same counts Redirect mode uses: the
+            // network part here, the redirect assignments inside the lock below.
+            $redirectService = app(ProviderProfileRedirectService::class);
+            $redirectProfiles = $candidateProfiles->get();
+            $redirectBaseCounts = $redirectService->fetchBaseCounts($playlist, $redirectProfiles);
+        } else {
+            $profileIds = $candidateProfiles
+                ->pluck('id')
+                ->map(fn ($id) => (string) $id)
+                ->all();
+            $proxyCounts = M3uProxyService::getActiveStreamsCountsBatch('provider_profile_id', $profileIds);
+        }
 
         $lockKey = "profile_select_lock:playlist:{$playlist->id}";
         $reservationId = 'reservation:'.bin2hex(random_bytes(8));
@@ -329,12 +343,20 @@ class ProfileService
             }
 
             // Inside the lock: select + increment atomically
+            if ($redirectService) {
+                $proxyCounts = $redirectService->connectionCounts($playlist, $redirectProfiles, $redirectBaseCounts, null);
+            }
+
             $profile = static::selectProfile($playlist, $excludeProfileId, $forceSelect, $clientIdentifier, $proxyCounts);
 
             if ($profile) {
                 // Reserve the slot immediately so the next concurrent request
                 // sees the updated count and picks a different profile (or waits).
                 static::incrementConnections($profile, $reservationId);
+
+                if ($redirectService) {
+                    $redirectService->recordProxyStream($profile, $reservationId);
+                }
 
                 // Mark this channel as having a pending reservation (short TTL so
                 // it self-expires if stream creation fails before finalizeReservation).
@@ -626,8 +648,14 @@ class ProfileService
 
         return Cache::remember("pool_status_{$playlist->id}", 5, function () use ($playlist) {
             $allProfiles = $playlist->profiles()->get();
-            $profileIds = $allProfiles->pluck('id')->map(fn ($id) => (string) $id)->all();
-            $proxyCounts = M3uProxyService::getActiveStreamsCountsBatch('provider_profile_id', $profileIds);
+
+            if ($playlist->usesProfileRedirect()) {
+                // Redirected streams never reach m3u-proxy; count them the way Redirect mode does.
+                $proxyCounts = app(ProviderProfileRedirectService::class)->poolStatusCounts($playlist, $allProfiles);
+            } else {
+                $profileIds = $allProfiles->pluck('id')->map(fn ($id) => (string) $id)->all();
+                $proxyCounts = M3uProxyService::getActiveStreamsCountsBatch('provider_profile_id', $profileIds);
+            }
 
             $profiles = [];
             $totalCapacity = 0;
@@ -676,10 +704,16 @@ class ProfileService
 
     /**
      * Refresh provider info for all profiles in a playlist.
+     *
+     * M3U-backed playlists have no provider API to query, so their profiles are skipped.
      */
     public static function refreshAllProfiles(Playlist $playlist): array
     {
         $results = [];
+
+        if (! $playlist->xtream) {
+            return $results;
+        }
 
         foreach ($playlist->profiles()->get() as $profile) {
             $results[$profile->id] = static::refreshProfile($profile);
@@ -690,10 +724,19 @@ class ProfileService
 
     /**
      * Refresh provider info for a single profile.
+     *
+     * Returns false without any network call for profiles of M3U-backed playlists,
+     * which expose no account API (see PlaylistProfile::supportsProviderInfo()).
      */
     public static function refreshProfile(PlaylistProfile $profile): bool
     {
         try {
+            if (! $profile->supportsProviderInfo()) {
+                Log::debug("Skipping provider info refresh for profile {$profile->id}: playlist is not Xtream-backed");
+
+                return false;
+            }
+
             $xtreamConfig = $profile->xtream_config;
 
             if (! $xtreamConfig) {
@@ -771,7 +814,11 @@ class ProfileService
             ];
         }
 
-        return static::testCredentials($xtreamConfig);
+        return static::testCredentials(
+            $xtreamConfig,
+            $profile->playlist?->user_agent,
+            $profile->playlist?->disable_ssl_verification,
+        );
     }
 
     /**
@@ -781,8 +828,10 @@ class ProfileService
      * useful for the "Test Profile" action in the UI.
      *
      * @param  array  $xtreamConfig  Array with 'url', 'username', 'password' keys
+     * @param  string|null  $userAgent  User agent of the playlist the credentials belong to
+     * @param  bool|null  $disableSslVerification  SSL setting of the playlist the credentials belong to
      */
-    public static function testCredentials(array $xtreamConfig): array
+    public static function testCredentials(array $xtreamConfig, ?string $userAgent = null, ?bool $disableSslVerification = null): array
     {
         try {
             if (empty($xtreamConfig['url']) || empty($xtreamConfig['username']) || empty($xtreamConfig['password'])) {
@@ -792,14 +841,8 @@ class ProfileService
                 ];
             }
 
-            $xtream = XtreamService::make(xtream_config: $xtreamConfig);
-
-            if (! $xtream) {
-                return [
-                    'valid' => false,
-                    'error' => 'Failed to connect to provider',
-                ];
-            }
+            $xtream = XtreamService::make(xtream_config: $xtreamConfig)
+                ->withRequestSettings($userAgent, $disableSslVerification);
 
             $userInfo = $xtream->userInfo(timeout: 5);
 
@@ -832,11 +875,12 @@ class ProfileService
     /**
      * Create the primary profile from a playlist's xtream_config.
      *
-     * Called when profiles are first enabled on a playlist.
+     * Called when profiles are first enabled on a playlist. M3U playlists (xtream
+     * off, even with a stale xtream_config) are handled by ensureM3uPrimaryProfile().
      */
     public static function createPrimaryProfile(Playlist $playlist): ?PlaylistProfile
     {
-        if (! $playlist->xtream_config) {
+        if (! $playlist->xtream || ! $playlist->xtream_config) {
             return null;
         }
 
@@ -849,7 +893,7 @@ class ProfileService
             'password' => $config['password'] ?? '',
         ];
 
-        $testResult = static::testCredentials($xtreamConfig);
+        $testResult = static::testCredentials($xtreamConfig, $playlist->user_agent, $playlist->disable_ssl_verification);
         $maxStreams = $testResult['valid'] ? $testResult['max_connections'] : 1;
 
         $profile = PlaylistProfile::create([
@@ -881,7 +925,9 @@ class ProfileService
      */
     public static function syncPrimaryProfile(Playlist $playlist): void
     {
-        if (! $playlist->xtream_config) {
+        // M3U playlists own their primary via ensureM3uPrimaryProfile(); a stale
+        // xtream_config left over from switching the playlist type must not overwrite it.
+        if (! $playlist->xtream || ! $playlist->xtream_config) {
             return;
         }
 
@@ -904,17 +950,103 @@ class ProfileService
             $primaryProfile->username !== $newUsername ||
             $primaryProfile->password !== $newPassword
         ) {
+            // The stored provider info (and an auto-disable after it reported the
+            // subscription expired) belonged to the previous account. The primary has
+            // no enable toggle in the UI, so a stale disable would otherwise be permanent.
             $primaryProfile->update([
                 'url' => $newUrl,
                 'username' => $newUsername,
                 'password' => $newPassword,
+                'enabled' => true,
+                'provider_info' => null,
+                'provider_info_updated_at' => null,
             ]);
+
+            // Fetch the new account's info, which also re-applies the expiry check.
+            RefreshPlaylistProfiles::dispatch(profileId: $primaryProfile->id);
 
             Log::info('Synced primary profile credentials to playlist xtream_config', [
                 'playlist_id' => $playlist->id,
                 'profile_id' => $primaryProfile->id,
             ]);
         }
+    }
+
+    /**
+     * Create the primary profile for an M3U playlist.
+     *
+     * The account's URL and credentials are parsed from the playlist's M3U URL when it
+     * carries them (get.php?username=..&password=.. or /USER/PASS/ forms). When it does
+     * not, the profile is created with blank credentials and stream URLs are parsed at
+     * stream time instead. M3U providers expose no account API, so max_streams starts
+     * at 1 and is set by the user.
+     */
+    private static function createM3uPrimaryProfile(Playlist $playlist): PlaylistProfile
+    {
+        $credentials = PlaylistProfile::parseM3uUrlCredentials($playlist->url);
+
+        return PlaylistProfile::create([
+            'playlist_id' => $playlist->id,
+            'user_id' => $playlist->user_id,
+            'name' => 'Primary Account',
+            'url' => $credentials['url'] ?? null,
+            'username' => $credentials['username'] ?? '',
+            'password' => $credentials['password'] ?? '',
+            'max_streams' => 1,
+            'priority' => 0,
+            'enabled' => true,
+            'is_primary' => true,
+        ]);
+    }
+
+    /**
+     * Ensure an M3U playlist's primary profile exists and follows its M3U URL.
+     *
+     * Called from the playlist form when a user saves an M3U playlist with profiles
+     * enabled - deliberately not from PlaylistListener, so playlists whose profiles
+     * were set up by other means never gain an auto-created primary. Xtream playlists
+     * (or profiles disabled) are left alone and return null.
+     *
+     * Credentials are only rewritten when the M3U URL carries some; a URL without
+     * credentials leaves the stored ones alone rather than blanking them. When
+     * $maxStreams is given (>= 1) it becomes the primary's stream limit, since M3U
+     * providers cannot report one.
+     */
+    public static function ensureM3uPrimaryProfile(Playlist $playlist, ?int $maxStreams = null): ?PlaylistProfile
+    {
+        if ($playlist->xtream || ! $playlist->profiles_enabled) {
+            return null;
+        }
+
+        $primaryProfile = $playlist->profiles()->where('is_primary', true)->first()
+            ?? static::createM3uPrimaryProfile($playlist);
+
+        $updates = [];
+
+        if (
+            ($credentials = PlaylistProfile::parseM3uUrlCredentials($playlist->url))
+            && ($primaryProfile->url !== $credentials['url']
+                || $primaryProfile->username !== $credentials['username']
+                || $primaryProfile->password !== $credentials['password'])
+        ) {
+            $updates = $credentials;
+        }
+
+        if ($maxStreams !== null && $maxStreams >= 1 && $primaryProfile->max_streams !== $maxStreams) {
+            $updates['max_streams'] = $maxStreams;
+        }
+
+        if ($updates) {
+            $primaryProfile->update($updates);
+
+            Log::info('Synced M3U primary profile from playlist form', [
+                'playlist_id' => $playlist->id,
+                'profile_id' => $primaryProfile->id,
+                'fields' => array_keys($updates),
+            ]);
+        }
+
+        return $primaryProfile;
     }
 
     /**

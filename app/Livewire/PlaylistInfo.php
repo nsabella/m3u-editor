@@ -110,7 +110,8 @@ class PlaylistInfo extends Component
             $stats['max_streams_reached'] = $activeStreams > 0 && $activeStreams >= $availableStreams;
             $stats['active_connections'] = "$activeStreams/$availableStreams";
         }
-        if ($playlist->xtream) {
+        // Pooled M3U playlists report their profiles' combined capacity the same way
+        if ($playlist->xtream || $playlist->profiles_enabled) {
             $xtreamStats = $this->getXtreamStats($playlist);
             if (! empty($xtreamStats)) {
                 $stats = array_merge($stats, $xtreamStats);
@@ -181,7 +182,7 @@ class PlaylistInfo extends Component
             return collect([$playlist]);
         }
 
-        if ($playlist instanceof CustomPlaylist && $playlist->hasPooledSourcePlaylists()) {
+        if ($playlist instanceof CustomPlaylist) {
             return $playlist->getPooledSourcePlaylists();
         }
 
@@ -209,7 +210,10 @@ class PlaylistInfo extends Component
     {
         $poolStatus = ProfileService::getPoolStatus($playlist);
         $maxConnections = $poolStatus['total_capacity'];
-        $activeConnections = M3uProxyService::getPlaylistActiveStreamsCount($playlist);
+        // Redirected streams never reach m3u-proxy, so Redirect mode uses the pool's own counts.
+        $activeConnections = $playlist->usesProfileRedirect()
+            ? $poolStatus['total_active']
+            : M3uProxyService::getPlaylistActiveStreamsCount($playlist);
 
         // Get earliest expiration from any profile
         $expires = null;
@@ -245,6 +249,7 @@ class PlaylistInfo extends Component
                 'expires_in_24_hours_or_less' => $expiresIn24HoursOrLess,
                 'profiles_enabled' => true,
                 'profile_count' => count($poolStatus['profiles']),
+                'title' => $playlist->xtream ? 'Xtream Provider Details' : 'Provider Pool Details',
             ],
         ];
     }

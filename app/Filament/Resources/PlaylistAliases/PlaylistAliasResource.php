@@ -604,7 +604,10 @@ class PlaylistAliasResource extends Resource implements CopilotResource
                                                                     'url' => $url,
                                                                     'username' => $username,
                                                                     'password' => $password,
-                                                                ]);
+                                                                ])->withRequestSettings(
+                                                                    $get('../../user_agent'),
+                                                                    Playlist::find($get('../../playlist_id'))?->disable_ssl_verification,
+                                                                );
 
                                                                 $result = $xtream->userInfo(timeout: 10);
 
@@ -1192,7 +1195,24 @@ class PlaylistAliasResource extends Resource implements CopilotResource
                             Section::make(__('Playlist Output'))
                                 ->description(__('Determines how the playlist is output'))
                                 ->collapsible()
-                                ->schema(PlaylistFacade::getOutputTogglesSchema()),
+                                ->schema([
+                                    ...PlaylistFacade::getOutputTogglesSchema(),
+                                    Forms\Components\TextInput::make('m3u_url_template')
+                                        ->extraInputAttributes(['class' => 'privacy-sensitive'])
+                                        ->label(__('Custom stream URL format (M3U only)'))
+                                        ->placeholder("pipe:///path/to/wrapper.sh '{url}'")
+                                        ->hintIcon(
+                                            'heroicon-m-question-mark-circle',
+                                            tooltip: __('{url} is replaced with the stream URL, and {url_encoded} with a URL-encoded version for use as a query parameter. In shell commands, put single quotes around {url}.')
+                                        )
+                                        ->helperText(__('Add text around every stream URL in the M3U of this alias, e.g. http://proxy/?url={url_encoded}. Leave empty to use the normal URL.'))
+                                        ->maxLength(2000)
+                                        ->regex('/\A[^\r\n]*\{url(?:_encoded)?\}[^\r\n]*\z/')
+                                        ->validationMessages([
+                                            'regex' => __('The format must be a single line and contain {url} or {url_encoded}.'),
+                                        ])
+                                        ->columnSpanFull(),
+                                ]),
                             Section::make(__('Streaming Output'))
                                 ->description(__('Output processing options'))
                                 ->collapsible()
@@ -1858,10 +1878,15 @@ class PlaylistAliasResource extends Resource implements CopilotResource
      * reactivity of fields inside the item on the create form, e.g. the URL
      * replacement toggle.
      *
+     * Duplicate URLs collapse to one entry: sources sharing a provider would
+     * otherwise get one entry each, and only the first would ever match.
+     *
      * @param  array<int, string>  $urls
      */
     protected static function setProviderEntries(Set $set, array $urls): void
     {
+        $urls = collect($urls)->filter()->unique(fn (string $url): string => strtolower($url))->all();
+
         $entries = [];
         foreach ($urls ?: [''] as $url) {
             $entries[(string) Str::uuid()] = [
@@ -1885,9 +1910,9 @@ class PlaylistAliasResource extends Resource implements CopilotResource
             return;
         }
 
-        // Pre-fill with the playlist's existing xtream config URL if available
+        // Pre-fill with the playlist's provider URL if available
         $playlist = Playlist::find($playlistId);
-        self::setProviderEntries($set, [$playlist?->xtream_config['url'] ?? '']);
+        self::setProviderEntries($set, [$playlist?->getProviderUrlForAlias() ?? '']);
     }
 
     /**
@@ -1925,7 +1950,7 @@ class PlaylistAliasResource extends Resource implements CopilotResource
             return;
         }
 
-        // One entry per source playlist that exposes an Xtream URL
+        // One entry per source playlist with a provider URL
         self::setProviderEntries($set, array_map(
             fn (array $source): string => $source['url'] ?? '',
             $mergedPlaylist->getSourcePlaylistsForAlias()

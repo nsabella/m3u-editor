@@ -2,21 +2,30 @@
 
 namespace App\Plugins;
 
+use App\Exceptions\PluginApiRequestException;
 use App\Jobs\ExecutePluginInvocation;
+use App\Models\CustomPlaylist;
+use App\Models\MergedPlaylist;
+use App\Models\Playlist;
+use App\Models\PlaylistAlias;
+use App\Models\PlaylistAuth;
 use App\Models\Plugin;
 use App\Models\PluginInstallReview;
 use App\Models\PluginRun;
 use App\Models\User;
+use App\Plugins\Contracts\ApiEndpointPluginInterface;
 use App\Plugins\Contracts\HookablePluginInterface;
 use App\Plugins\Contracts\LifecyclePluginInterface;
 use App\Plugins\Contracts\PluginInterface;
 use App\Plugins\Contracts\PluginSelectOptionsProviderInterface;
 use App\Plugins\Contracts\ScheduledPluginInterface;
 use App\Plugins\Support\PluginActionResult;
+use App\Plugins\Support\PluginApiRequestContext;
 use App\Plugins\Support\PluginExecutionContext;
 use App\Plugins\Support\PluginSelectOptionsContext;
 use App\Plugins\Support\PluginUninstallContext;
 use App\Plugins\Support\PluginValidationResult;
+use App\Support\SafeZipExtractor;
 use Carbon\CarbonInterface;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Database\Eloquent\Model;
@@ -26,10 +35,12 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 use PharData;
 use RuntimeException;
@@ -70,6 +81,7 @@ class PluginManager
                 'capabilities' => $manifest?->capabilities ?? Arr::get($result->manifestData, 'capabilities', []),
                 'hooks' => $manifest?->hooks ?? Arr::get($result->manifestData, 'hooks', []),
                 'actions' => $manifest?->actions ?? Arr::get($result->manifestData, 'actions', []),
+                'api_endpoints' => $manifest?->apiEndpoints ?? [],
                 'permissions' => $manifest?->permissions ?? Arr::get($result->manifestData, 'permissions', []),
                 'schema_definition' => $manifest?->schema ?? Arr::get($result->manifestData, 'schema', []),
                 'settings_schema' => $manifest?->settings ?? Arr::get($result->manifestData, 'settings', []),
@@ -157,6 +169,7 @@ class PluginManager
             'capabilities' => $result->manifest?->capabilities ?? $plugin->capabilities,
             'hooks' => $result->manifest?->hooks ?? $plugin->hooks,
             'actions' => $result->manifest?->actions ?? $plugin->actions,
+            'api_endpoints' => $result->manifest?->apiEndpoints ?? $plugin->api_endpoints,
             'permissions' => $result->manifest?->permissions ?? $plugin->permissions,
             'schema_definition' => $result->manifest?->schema ?? $plugin->schema_definition,
             'settings_schema' => $result->manifest?->settings ?? $plugin->settings_schema,
@@ -660,6 +673,107 @@ class PluginManager
         }
 
         return $metadata['owner'].'/'.$metadata['repo'];
+    }
+
+    /**
+     * Answer an authenticated Xtream login's call to a manifest-declared API endpoint.
+     *
+     * Only ids listed in the trusted manifest are routable, and the plugin only ever sees
+     * the endpoint's declared fields after host validation.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array<mixed>
+     *
+     * @throws PluginApiRequestException
+     */
+    public function handleApiRequest(
+        string $pluginId,
+        string $endpointId,
+        array $input,
+        Playlist|CustomPlaylist|MergedPlaylist|PlaylistAlias $playlist,
+        ?PlaylistAuth $playlistAuth = null,
+    ): array {
+        if (! config('plugins.enabled', true)) {
+            throw PluginApiRequestException::notFound();
+        }
+
+        $plugin = $this->findPluginById($pluginId);
+        if (! $plugin || ! $plugin->isInstalled() || ! $plugin->available || $plugin->getApiEndpointDefinition($endpointId) === null) {
+            throw PluginApiRequestException::notFound();
+        }
+
+        $plugin = $this->pluginReadyForApiRequest($plugin);
+
+        // Re-check against the (possibly refreshed) registry row: the declaration may have changed on disk.
+        if (! $plugin->exposesApiEndpoints() || $plugin->getApiEndpointDefinition($endpointId) === null) {
+            throw PluginApiRequestException::notFound();
+        }
+
+        $validator = Validator::make($input, $this->schemaMapper->apiEndpointRules($plugin, $endpointId));
+        if ($validator->fails()) {
+            throw PluginApiRequestException::invalidPayload($validator->errors()->keys());
+        }
+
+        try {
+            $instance = $this->resolvePluginInstance($plugin);
+            if (! $instance instanceof ApiEndpointPluginInterface) {
+                throw new RuntimeException("Plugin [{$plugin->plugin_id}] does not implement API endpoints.");
+            }
+
+            return $instance->handleApiRequest(
+                $endpointId,
+                $validator->validated(),
+                PluginApiRequestContext::make($plugin, $endpointId, $playlist, $playlistAuth, $this->resolvedSettings($plugin)),
+            );
+        } catch (ValidationException $exception) {
+            throw PluginApiRequestException::invalidPayload(array_keys($exception->errors()));
+        } catch (Throwable $exception) {
+            Log::warning('Plugin API request failed', [
+                'plugin_id' => $plugin->plugin_id,
+                'endpoint' => $endpointId,
+                'exception' => $exception,
+            ]);
+
+            throw PluginApiRequestException::failed();
+        }
+    }
+
+    /**
+     * Re-hash the plugin's files against the trusted snapshot before loading its code,
+     * the same guarantee instantiate() gives actions and hooks. The registry row is
+     * only rewritten (via validate()) when something drifted, so a busy endpoint does
+     * not write to the database on every request.
+     *
+     * @throws PluginApiRequestException
+     */
+    private function pluginReadyForApiRequest(Plugin $plugin): Plugin
+    {
+        $onDisk = $this->normalizeHashSnapshot(
+            $this->integrityService->hashesForPlugin((string) $plugin->path, $plugin->entrypoint),
+        );
+
+        $unchanged = $onDisk !== []
+            && $onDisk === $this->normalizeHashSnapshot($plugin->trusted_hashes ?? [])
+            && $onDisk === $this->currentHashSnapshot($plugin)
+            && $plugin->validation_status === 'valid'
+            && $plugin->hasVerifiedIntegrity();
+
+        if (! $unchanged) {
+            $plugin = $this->validate($plugin);
+        }
+
+        if (! $plugin->available) {
+            throw PluginApiRequestException::notFound();
+        }
+
+        try {
+            $this->assertPluginLoadable($plugin, requireEnabled: true);
+            $this->assertPluginRunnable($plugin);
+        } catch (RuntimeException) {
+            throw PluginApiRequestException::forbidden();
+        }
+
+        return $plugin;
     }
 
     public function executeAction(
@@ -1873,23 +1987,6 @@ class PluginManager
         }
     }
 
-    private function guardArchiveEntryBudget(int &$fileCount, int &$byteCount, int $entrySize, string $archivePath): void
-    {
-        $maxFileCount = (int) config('plugins.archive_limits.max_file_count', 500);
-        $maxExtractedBytes = (int) config('plugins.archive_limits.max_extracted_bytes', 100 * 1024 * 1024);
-
-        $fileCount++;
-        $byteCount += max($entrySize, 0);
-
-        if ($maxFileCount > 0 && $fileCount > $maxFileCount) {
-            throw new RuntimeException("Plugin archive [{$archivePath}] contains too many files.");
-        }
-
-        if ($maxExtractedBytes > 0 && $byteCount > $maxExtractedBytes) {
-            throw new RuntimeException("Plugin archive [{$archivePath}] exceeds the maximum extracted payload size.");
-        }
-    }
-
     private function isPathWithinConfiguredDirectories(string $path, array $directories): bool
     {
         foreach ($directories as $directory) {
@@ -2069,7 +2166,7 @@ class PluginManager
             }
 
             try {
-                $this->extractZipArchiveSafely($zip, $extractRoot, $archivePath);
+                $this->pluginArchiveExtractor()->extract($zip, $extractRoot, $archivePath);
             } finally {
                 $zip->close();
             }
@@ -2099,71 +2196,31 @@ class PluginManager
         throw new RuntimeException('Plugin archives must use .zip, .tar, .tar.gz, or .tgz.');
     }
 
-    private function extractZipArchiveSafely(ZipArchive $zip, string $extractRoot, string $archivePath): void
+    private function pluginArchiveExtractor(): SafeZipExtractor
     {
-        $fileCount = 0;
-        $byteCount = 0;
-
-        for ($index = 0; $index < $zip->numFiles; $index++) {
-            $stat = $zip->statIndex($index);
-            if (! is_array($stat) || ! isset($stat['name'])) {
-                throw new RuntimeException("Plugin archive [{$archivePath}] contains an unreadable zip entry.");
-            }
-
-            $normalizedPath = $this->normalizeArchiveEntryPath((string) $stat['name'], $archivePath);
-
-            $operatingSystem = 0;
-            $attributes = 0;
-            if ($zip->getExternalAttributesIndex($index, $operatingSystem, $attributes)) {
-                $fileType = ($attributes >> 16) & 0xF000;
-                if ($fileType === 0xA000) {
-                    throw new RuntimeException("Plugin archive [{$archivePath}] contains a symlink entry [{$stat['name']}], which is not allowed.");
-                }
-            }
-
-            $destinationPath = $this->archiveDestinationPath($extractRoot, $normalizedPath);
-            if (str_ends_with((string) $stat['name'], '/')) {
-                File::ensureDirectoryExists($destinationPath);
-
-                continue;
-            }
-
-            $this->guardArchiveEntryBudget($fileCount, $byteCount, (int) ($stat['size'] ?? 0), $archivePath);
-
-            $stream = $zip->getStream((string) $stat['name']);
-            if ($stream === false) {
-                throw new RuntimeException("Plugin archive [{$archivePath}] contains an unreadable file entry [{$stat['name']}].");
-            }
-
-            File::ensureDirectoryExists(dirname($destinationPath));
-
-            $handle = fopen($destinationPath, 'wb');
-            if ($handle === false) {
-                fclose($stream);
-                throw new RuntimeException("Unable to write extracted plugin file [{$destinationPath}].");
-            }
-
-            stream_copy_to_stream($stream, $handle);
-            fclose($stream);
-            fclose($handle);
-        }
+        return new SafeZipExtractor(
+            archiveLabel: 'Plugin archive',
+            maxFileCount: (int) config('plugins.archive_limits.max_file_count', 500),
+            maxExtractedBytes: (int) config('plugins.archive_limits.max_extracted_bytes', 100 * 1024 * 1024),
+        );
     }
 
     private function extractPharArchiveSafely(PharData $phar, string $archiveToExtract, string $extractRoot, string $displayArchivePath): void
     {
         $fileCount = 0;
         $byteCount = 0;
+        $extractor = $this->pluginArchiveExtractor();
         $iterator = new \RecursiveIteratorIterator($phar, \RecursiveIteratorIterator::SELF_FIRST);
 
         foreach ($iterator as $entry) {
             $relativePath = $this->relativePharEntryPath((string) $entry->getPathname(), $archiveToExtract);
-            $normalizedPath = $this->normalizeArchiveEntryPath($relativePath, $displayArchivePath);
+            $normalizedPath = $extractor->normalizeEntryPath($relativePath, $displayArchivePath);
 
             if (method_exists($entry, 'isLink') && $entry->isLink()) {
                 throw new RuntimeException("Plugin archive [{$displayArchivePath}] contains a symlink entry [{$relativePath}], which is not allowed.");
             }
 
-            $destinationPath = $this->archiveDestinationPath($extractRoot, $normalizedPath);
+            $destinationPath = $extractor->destinationPath($extractRoot, $normalizedPath);
             if ($entry->isDir()) {
                 File::ensureDirectoryExists($destinationPath);
 
@@ -2174,7 +2231,7 @@ class PluginManager
                 throw new RuntimeException("Plugin archive [{$displayArchivePath}] contains an unsupported entry type [{$relativePath}].");
             }
 
-            $this->guardArchiveEntryBudget($fileCount, $byteCount, (int) $entry->getSize(), $displayArchivePath);
+            $extractor->guardEntryBudget($fileCount, $byteCount, (int) $entry->getSize(), $displayArchivePath);
 
             $contents = file_get_contents($entry->getPathname());
             if ($contents === false) {
@@ -2184,31 +2241,6 @@ class PluginManager
             File::ensureDirectoryExists(dirname($destinationPath));
             File::put($destinationPath, $contents);
         }
-    }
-
-    private function normalizeArchiveEntryPath(string $entryName, string $archivePath): string
-    {
-        $normalized = str_replace('\\', '/', trim($entryName));
-        $normalized = preg_replace('#/+#', '/', $normalized) ?? $normalized;
-        $normalized = preg_replace('#^(?:\./)+#', '', $normalized) ?? $normalized;
-        $trimmed = trim($normalized, '/');
-
-        if ($trimmed === '') {
-            throw new RuntimeException("Plugin archive [{$archivePath}] contains an empty entry name.");
-        }
-
-        if (str_contains($trimmed, "\0") || preg_match('/^[A-Za-z]:\//', $trimmed) === 1 || str_starts_with($normalized, '/')) {
-            throw new RuntimeException("Plugin archive [{$archivePath}] contains an absolute path entry [{$entryName}].");
-        }
-
-        $segments = explode('/', $trimmed);
-        foreach ($segments as $segment) {
-            if ($segment === '' || $segment === '.' || $segment === '..') {
-                throw new RuntimeException("Plugin archive [{$archivePath}] contains an unsafe path entry [{$entryName}].");
-            }
-        }
-
-        return implode('/', $segments);
     }
 
     private function relativePharEntryPath(string $entryPath, string $archiveToExtract): string
@@ -2222,11 +2254,6 @@ class PluginManager
         }
 
         return Str::after($normalizedEntryPath, $prefix);
-    }
-
-    private function archiveDestinationPath(string $extractRoot, string $normalizedPath): string
-    {
-        return rtrim($extractRoot, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.str_replace('/', DIRECTORY_SEPARATOR, $normalizedPath);
     }
 
     private function locateExtractedPluginRoot(string $extractRoot): string

@@ -10,6 +10,7 @@ use App\Http\Controllers\BackupDownloadController;
 use App\Http\Controllers\CachedContentStreamController;
 use App\Http\Controllers\ChannelController;
 use App\Http\Controllers\CustomPlaylistController;
+use App\Http\Controllers\DvrArtworkController;
 use App\Http\Controllers\DvrRecordingDownloadController;
 use App\Http\Controllers\DvrStreamController;
 use App\Http\Controllers\EpgController;
@@ -18,6 +19,7 @@ use App\Http\Controllers\EpgGenerateController;
 use App\Http\Controllers\GroupController;
 use App\Http\Controllers\LogoProxyController;
 use App\Http\Controllers\LogoRepositoryController;
+use App\Http\Controllers\M3uTvWebAppController;
 use App\Http\Controllers\MediaServerProxyController;
 use App\Http\Controllers\NetworkEpgController;
 use App\Http\Controllers\NetworkHlsController;
@@ -37,6 +39,7 @@ use App\Http\Controllers\WatchProgressController;
 use App\Http\Controllers\WebhookTestController;
 use App\Http\Controllers\XtreamApiController;
 use App\Http\Controllers\XtreamStreamController;
+use App\Services\DvrArtworkService;
 use App\Services\ExternalIpService;
 use Illuminate\Routing\Middleware\ValidateSignature;
 use Illuminate\Support\Facades\Route;
@@ -180,6 +183,12 @@ Route::get('/dvr/signed/{uuid}/live.m3u8', [DvrStreamController::class, 'signedH
 Route::get('/dvr/signed/{uuid}.{format?}', [DvrStreamController::class, 'signedStream'])
     ->middleware(ValidateSignature::relative(['client_id']))
     ->name('dvr.recording.stream.signed');
+// Generated library artwork for DVR recordings no metadata provider matched.
+Route::get('/dvr/artwork/{kind}/{logo}.jpg', DvrArtworkController::class)
+    ->whereIn('kind', [DvrArtworkService::POSTER, DvrArtworkService::BACKDROP])
+    ->where('logo', '[A-Za-z0-9\-_]+')
+    ->middleware(ValidateSignature::relative())
+    ->name('dvr.artwork');
 Route::get('/dvr/{username}/{password}/{uuid}/live.m3u8', [DvrStreamController::class, 'hlsPlaylist'])
     ->name('dvr.recording.hls.playlist');
 Route::get('/dvr/{username}/{password}/{uuid}/edl', [DvrStreamController::class, 'edl'])
@@ -467,14 +476,13 @@ Route::middleware(['throttle:5,1,epg-sync'])->prefix('epg')->group(function () {
 });
 
 /*
- * Flutter TV web app entry point (aligned with the /m3u-proxy prefix).
- * Everything after /m3u-tv/ is a static file already served directly by
- * Herd/nginx (public/m3u-tv/*); only the bare entry path falls through to
- * the router, since Herd's static-file check requires an exact file match
- * and won't resolve a directory to its index.html.
+ * M3U TV web app (aligned with the /m3u-proxy prefix), installed and updated
+ * from Settings > TV App independently of editor releases. See
+ * M3uTvWebAppController for its caching and cross-origin isolation headers.
  */
-Route::get('/m3u-tv', fn () => redirect('/m3u-tv/'));
-Route::get('/m3u-tv/', fn () => response()->file(public_path('m3u-tv/index.html')));
+Route::get('/m3u-tv/{path?}', M3uTvWebAppController::class)
+    ->where('path', '.*')
+    ->name('m3u-tv.web');
 
 /*
  * Xtream API endpoints at root

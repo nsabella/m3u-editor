@@ -14,6 +14,7 @@ use App\Services\StreamProfileRuleEvaluator;
 use App\Services\XtreamService;
 use App\Settings\GeneralSettings;
 use App\Support\ChannelNumber;
+use App\Support\LocalMetadata;
 use App\Support\TmdbEnrichment;
 use Exception;
 use Filament\Notifications\Notification;
@@ -56,6 +57,7 @@ class Channel extends Model
         'network_id' => 'integer',
         'group_id' => 'integer',
         'stream_profile_id' => 'integer',
+        'catchup_channel_id' => 'integer',
         'extvlcopt' => 'array',
         'kodidrop' => 'array',
         'is_custom' => 'boolean',
@@ -99,6 +101,15 @@ class Channel extends Model
     public function aioIntegration(): BelongsTo
     {
         return $this->belongsTo(MediaServerIntegration::class, 'aio_integration_id');
+    }
+
+    /**
+     * Per-title AIOStreams auto-selection profile override (no DB foreign key,
+     * see the add_aio_match_profile_columns migration).
+     */
+    public function aioMatchProfile(): BelongsTo
+    {
+        return $this->belongsTo(AioStreamsMatchProfile::class, 'aio_match_profile_id');
     }
 
     public function streamProfile(): BelongsTo
@@ -316,6 +327,72 @@ class Channel extends Model
         return $this->morphMany(StrmFileMapping::class, 'syncable');
     }
 
+    /**
+     * The channel this one borrows catchup from (#1661). Live playback keeps this
+     * channel's own source; only catchup requests are served from the linked one.
+     * Use linkedCatchupChannel() to get it only when the link is actually usable.
+     */
+    public function catchupChannel(): BelongsTo
+    {
+        return $this->belongsTo(Channel::class, 'catchup_channel_id');
+    }
+
+    /**
+     * The linked catchup channel when the link can be used: both are live channels
+     * owned by the same user, the link isn't to itself, and the linked channel has
+     * catchup of its own. Links aren't followed further, so they never chain.
+     */
+    public function linkedCatchupChannel(): ?Channel
+    {
+        if (! $this->catchup_channel_id || $this->catchup_channel_id === $this->id || $this->is_vod) {
+            return null;
+        }
+
+        $linked = $this->catchupChannel;
+        if (! $linked || $linked->user_id !== $this->user_id || $linked->is_vod || empty($linked->catchup)) {
+            return null;
+        }
+
+        return $linked;
+    }
+
+    /**
+     * Whether catchup can be served for this channel, either from its own
+     * catchup or from a usable linked catchup channel.
+     */
+    public function supportsCatchup(): bool
+    {
+        return ! empty($this->catchup) || $this->hasLinkedCatchup();
+    }
+
+    /**
+     * Whether this channel has a usable catchup link. Rows from the playlist output
+     * query (PlaylistGenerateController::getChannelQuery()) carry the link's state as
+     * joined columns, so cursor-streamed output never needs a query per channel.
+     */
+    public function hasLinkedCatchup(): bool
+    {
+        if (array_key_exists('linked_catchup', $this->attributes)) {
+            return ! empty($this->attributes['linked_catchup']);
+        }
+
+        return $this->linkedCatchupChannel() !== null;
+    }
+
+    /**
+     * The archive window in hours. With a usable linked catchup channel, catchup is
+     * always served from it, so its window wins (falling back to this channel's own
+     * only when the linked one has none recorded); otherwise this channel's own.
+     */
+    public function catchupShiftHours(): int
+    {
+        $linkedShift = array_key_exists('linked_catchup', $this->attributes)
+            ? (! empty($this->attributes['linked_catchup']) ? (int) ($this->attributes['linked_catchup_shift'] ?? 0) : 0)
+            : (int) ($this->linkedCatchupChannel()?->shift ?? 0);
+
+        return $linkedShift ?: (int) ($this->shift ?? 0);
+    }
+
     public function failoverChannels(): HasManyThrough
     {
         return $this->hasManyThrough(
@@ -373,6 +450,62 @@ class Channel extends Model
             PlaylistChannelId::Title => $this->title_custom ?? $this->title,
             default => $this->stream_id_custom ?? $this->source_id ?? $this->stream_id,
         };
+    }
+
+    /**
+     * The `tvg-type` to emit in M3U output: the user's `tvg_type` override, else the
+     * provider's `stream_type`, else "live" (or "movies" for VOD). Xtream vocabulary from
+     * the provider is translated to the M3U equivalents ("movie" -> "movies",
+     * "series" -> "tvshows", "created_live" -> "live") so Xtream-sourced VOD keeps
+     * reporting "movies" and panel-created live channels keep reporting "live".
+     */
+    public function resolveM3uTvgType(): string
+    {
+        $type = $this->resolveStoredStreamType();
+
+        return match ($type) {
+            null => $this->is_vod ? 'movies' : 'live',
+            'created_live' => 'live',
+            'movie' => 'movies',
+            'series' => 'tvshows',
+            default => $type,
+        };
+    }
+
+    /**
+     * Live `stream_type` values real Xtream panels send. Players can build the playback
+     * URL from `stream_type`, so anything else (e.g. "movie"/"series") would route a live
+     * channel to the wrong endpoint.
+     *
+     * @var list<string>
+     */
+    public const XTREAM_LIVE_STREAM_TYPES = ['live', 'created_live', 'radio_streams'];
+
+    /**
+     * The `stream_type` to emit from the Xtream `get_live_streams` action: the user's
+     * `tvg_type` override, else the provider's `stream_type`, as long as it is a live type
+     * Xtream panels use ("live", "created_live", "radio_streams"), else "live".
+     */
+    public function resolveXtreamLiveStreamType(): string
+    {
+        $type = $this->resolveStoredStreamType();
+
+        return in_array($type, self::XTREAM_LIVE_STREAM_TYPES, true) ? $type : 'live';
+    }
+
+    /**
+     * The stored stream type, override first, normalized to lowercase, or null when unset.
+     */
+    private function resolveStoredStreamType(): ?string
+    {
+        foreach ([$this->tvg_type, $this->stream_type] as $candidate) {
+            $normalized = strtolower(trim((string) $candidate));
+            if ($normalized !== '') {
+                return $normalized;
+            }
+        }
+
+        return null;
     }
 
     public function getFloatingPlayerAttributes(?string $username = null, ?string $password = null): array
@@ -914,17 +1047,29 @@ class Channel extends Model
                         Log::warning("Unable to parse release date \"{$dateToParse}\" for VOD {$this->id}");
                     }
                 }
+                // Keep TMDB-only enrichment (cast_list/clearlogo/related_tmdb) the
+                // provider payload never carries, or this refresh would wipe it. With
+                // $preferTmdb, TMDB-owned fields on an enriched row also win over the provider.
+                $info = TmdbEnrichment::preserveOnProviderRefresh(
+                    $this->info,
+                    $movieData['info'] ?? null,
+                    $preferTmdb ? TmdbEnrichment::PREFERRED_VOD_INFO_KEYS : [],
+                );
+                $movieDataUpdate = $movieData['movie_data'] ?? null;
+
+                // With local metadata authoritative, a refresh of an already-fetched title
+                // only fills what is still blank, and the stored added date stays put.
+                if ($playlist->preserve_vod_metadata && $this->last_metadata_fetch) {
+                    $info = LocalMetadata::keepLocal($this->info, $info);
+                    if (is_array($movieDataUpdate) && filled($this->movie_data['added'] ?? null)) {
+                        $movieDataUpdate['added'] = $this->movie_data['added'];
+                    }
+                }
+
                 $update = [
                     'year' => $year,
-                    // Keep TMDB-only enrichment (cast_list/clearlogo/related_tmdb) the
-                    // provider payload never carries, or this refresh would wipe it. With
-                    // $preferTmdb, TMDB-owned fields on an enriched row also win over the provider.
-                    'info' => TmdbEnrichment::preserveOnProviderRefresh(
-                        $this->info,
-                        $movieData['info'] ?? null,
-                        $preferTmdb ? TmdbEnrichment::PREFERRED_VOD_INFO_KEYS : [],
-                    ),
-                    'movie_data' => $movieData['movie_data'] ?? null,
+                    'info' => $info,
+                    'movie_data' => $movieDataUpdate,
                     'last_metadata_fetch' => now(),
                 ];
 

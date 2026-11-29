@@ -119,7 +119,7 @@ class MergedPlaylist extends Model
     }
 
     /**
-     * Source playlists that expose an Xtream API URL, shaped for the PlaylistAlias
+     * Source playlists with provider URLs, shaped for the PlaylistAlias
      * credential-swap form. Mirrors CustomPlaylist::getSourcePlaylistsForAlias().
      *
      * @return array<int, array{id: int, name: string, url: string}>
@@ -129,7 +129,7 @@ class MergedPlaylist extends Model
         return $this->playlists()
             ->get()
             ->map(function (Playlist $playlist): array {
-                $url = $playlist->xtream_config['url'] ?? null;
+                $url = $playlist->getProviderUrlForAlias();
 
                 return [
                     'id' => $playlist->id,
@@ -184,6 +184,25 @@ class MergedPlaylist extends Model
                     ->whereExists(fn ($matches) => self::enabledMovieMatches($matches)
                         ->whereColumn('media_source_matches.media_channel_id', 'copies.id')
                         ->whereColumn('media_source_matches.playlist_id', '!=', 'channels.playlist_id'))));
+    }
+
+    /**
+     * Which of a source's series rows (series, seasons or episodes, per [$table]) a merge
+     * includes, shared with merged-playlist aliases: everything when the source contributes
+     * series, and otherwise still the series the DVR created from its recordings. The
+     * include_series toggle is for provider series; a DVR recording stays reachable through
+     * the merge (see DvrAccessScope::settingIdsForPlaylist()) for as long as its source is
+     * not fully excluded, so its library series follows the same rule.
+     */
+    public static function includesSeriesFromSource(string $table): Closure
+    {
+        return fn ($query) => $query
+            ->where('merged_playlist_playlist.include_series', true)
+            ->orWhere(fn ($dvr) => $dvr
+                ->where("{$table}.import_batch_no", 'dvr')
+                ->where(fn ($included) => $included
+                    ->where('merged_playlist_playlist.include_live', true)
+                    ->orWhere('merged_playlist_playlist.include_vod', true)));
     }
 
     /**
@@ -289,7 +308,7 @@ class MergedPlaylist extends Model
             'playlist_id',
             'id',
             'playlist_id'
-        )->where('merged_playlist_playlist.include_series', true)
+        )->where(self::includesSeriesFromSource('series'))
             ->where(self::onlyUnmatchedSeries('series'));
     }
 
@@ -307,7 +326,7 @@ class MergedPlaylist extends Model
             'playlist_id',
             'id',
             'playlist_id'
-        )->where('merged_playlist_playlist.include_series', true)
+        )->where(self::includesSeriesFromSource('seasons'))
             ->where(self::onlyUnmatchedSeries('seasons'));
     }
 
@@ -320,7 +339,7 @@ class MergedPlaylist extends Model
             'playlist_id',
             'id',
             'playlist_id'
-        )->where('merged_playlist_playlist.include_series', true)
+        )->where(self::includesSeriesFromSource('episodes'))
             ->where(self::onlyUnmatchedSeries('episodes'));
     }
 

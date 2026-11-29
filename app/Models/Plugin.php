@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -19,6 +20,7 @@ class Plugin extends Model
         'permissions' => 'array',
         'schema_definition' => 'array',
         'actions' => 'array',
+        'api_endpoints' => 'array',
         'settings_schema' => 'array',
         'settings' => 'array',
         'data_ownership' => 'array',
@@ -36,6 +38,19 @@ class Plugin extends Model
         'last_validated_at' => 'datetime',
         'uninstalled_at' => 'datetime',
     ];
+
+    /**
+     * Enabled, valid plugins that declare the `scheduled` capability: the ones
+     * plugins:run-scheduled asks for due invocations.
+     */
+    public function scopeRunnableScheduled(Builder $query): Builder
+    {
+        return $query
+            ->where('enabled', true)
+            ->where('available', true)
+            ->where('validation_status', 'valid')
+            ->whereJsonContains('capabilities', 'scheduled');
+    }
 
     public function runs(): HasMany
     {
@@ -68,6 +83,26 @@ class Plugin extends Model
         }
 
         return null;
+    }
+
+    public function getApiEndpointDefinition(string $endpointId): ?array
+    {
+        foreach ($this->api_endpoints ?? [] as $endpoint) {
+            if (($endpoint['id'] ?? null) === $endpointId) {
+                return $endpoint;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether this plugin exposes HTTP endpoints that Xtream logins can call.
+     */
+    public function exposesApiEndpoints(): bool
+    {
+        return in_array('api_endpoints', $this->capabilities ?? [], true)
+            && ($this->api_endpoints ?? []) !== [];
     }
 
     public function getSetting(string $key, mixed $default = null): mixed

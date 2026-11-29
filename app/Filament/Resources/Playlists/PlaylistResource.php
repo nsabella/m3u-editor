@@ -253,7 +253,7 @@ class PlaylistResource extends Resource implements CopilotResource
                 TextColumn::make('user_info')
                     ->label(__('Provider Streams'))
                     ->getStateUsing(function ($record) {
-                        if ($record->xtream) {
+                        if ($record->xtream || $record->profiles_enabled) {
                             try {
                                 // If profiles are enabled, show total capacity from all profiles
                                 if ($record->profiles_enabled) {
@@ -272,7 +272,7 @@ class PlaylistResource extends Resource implements CopilotResource
                         return 'N/A';
                     })
                     ->description(function (Playlist $record): string {
-                        if (! $record->xtream) {
+                        if (! $record->xtream && ! $record->profiles_enabled) {
                             return '';
                         }
                         // If profiles are enabled, show combined active count
@@ -339,17 +339,14 @@ class PlaylistResource extends Resource implements CopilotResource
                 ProgressColumn::make('progress')
                     ->label(__('Live Sync'))
                     ->sortable()
-                    ->poll(fn ($record) => $record->status === Status::Processing || $record->status === Status::Pending ? '3s' : null)
                     ->toggleable(),
                 ProgressColumn::make('vod_progress')
                     ->label(__('VOD Sync'))
                     ->sortable()
-                    ->poll(fn ($record) => $record->status === Status::Processing || $record->status === Status::Pending ? '3s' : null)
                     ->toggleable(),
                 ProgressColumn::make('series_progress')
                     ->label(__('Series Sync'))
                     ->sortable()
-                    ->poll(fn ($record) => $record->status === Status::Processing || $record->status === Status::Pending ? '3s' : null)
                     ->toggleable(),
                 ToggleColumn::make('enable_proxy')
                     ->label(__('Proxy'))
@@ -932,7 +929,7 @@ class PlaylistResource extends Resource implements CopilotResource
                                             'url' => $url,
                                             'username' => $username,
                                             'password' => $password,
-                                        ]);
+                                        ])->withRequestSettings($get('user_agent'), $get('disable_ssl_verification'));
 
                                         $result = $xtream->userInfo(timeout: 10);
 
@@ -1022,7 +1019,7 @@ class PlaylistResource extends Resource implements CopilotResource
                                         ->icon('heroicon-o-signal')
                                         ->color('info')
                                         ->tooltip(__('Test connection to this fallback URL'))
-                                        ->action(function (array $arguments, Repeater $component, ?Playlist $record): void {
+                                        ->action(function (array $arguments, Repeater $component, Get $get, ?Playlist $record): void {
                                             $itemKey = $arguments['item'];
                                             $allItems = $component->getState();
                                             $url = $allItems[$itemKey]['url'] ?? null;
@@ -1056,7 +1053,7 @@ class PlaylistResource extends Resource implements CopilotResource
                                                     'url' => $url,
                                                     'username' => $username,
                                                     'password' => $password,
-                                                ]);
+                                                ])->withRequestSettings($get('user_agent'), $get('disable_ssl_verification'));
 
                                                 $result = $xtream->userInfo(timeout: 10);
 
@@ -1201,15 +1198,19 @@ class PlaylistResource extends Resource implements CopilotResource
                         ->default(false),
                 ]),
 
-            // Provider Profiles Section (Xtream only)
+            // Provider Profiles Section (Xtream and M3U playlists)
             Section::make(__('Provider Profiles'))
-                ->description(__('Pool multiple Xtream accounts from this provider to increase concurrent stream capacity.'))
+                ->description(fn (Get $get): string => $get('xtream')
+                    ? __('Pool multiple Xtream accounts from this provider to increase concurrent stream capacity.')
+                    : __('Pool multiple accounts from this provider under one M3U playlist. Channels and groups sync from the primary account; each additional profile\'s credentials are swapped into the stream URL when a stream starts.'))
                 ->icon('heroicon-o-user-group')
                 ->iconSize('md')
                 ->collapsible()
                 ->compact()
                 ->collapsed(fn (?Playlist $record): bool => ! ($record?->profiles_enabled ?? false))
-                ->hidden(fn (Get $get): bool => ! (auth()->user()->canUseProxy() && $get('xtream')))
+                // Without proxy access, profiles still work in Redirect mode (players go
+                // straight to the provider), so the section stays and Redirect is locked on.
+                ->hidden(fn (?Playlist $record): bool => $record?->is_network_playlist ?? false)
                 ->schema([
                     Grid::make()
                         ->columns(3)
@@ -1217,22 +1218,28 @@ class PlaylistResource extends Resource implements CopilotResource
                         ->schema([
                             Toggle::make('profiles_enabled')
                                 ->label(__('Enable Provider Profiles'))
-                                ->helperText(__('NOTE: When enabled, proxy mode is required for accurate connection tracking.'))
+                                ->helperText(fn (): string => auth()->user()->canUseProxy()
+                                    ? __('NOTE: When enabled, proxy mode is required for accurate connection tracking, unless Redirect mode is used.')
+                                    : __('The proxy is not available to you, so Provider Profiles redirect players straight to the provider.'))
                                 ->live()
-                                ->afterStateUpdated(function (Set $set, $state) {
+                                ->afterStateUpdated(function (Set $set, Get $get, $state) {
                                     if ($state) {
-                                        $set('enable_proxy', true);
+                                        if (! auth()->user()->canUseProxy()) {
+                                            $set('profiles_redirect', true);
+                                        }
+                                        $set('enable_proxy', ! $get('profiles_redirect'));
                                     }
                                 })
                                 ->rules([
-                                    fn (): \Closure => function (string $attribute, $value, \Closure $fail) {
-                                        if ($value && ! config('proxy.m3u_proxy_token')) {
+                                    fn (Get $get): \Closure => function (string $attribute, $value, \Closure $fail) use ($get) {
+                                        if ($value && ! $get('profiles_redirect') && ! config('proxy.m3u_proxy_token')) {
                                             $fail('Provider Profiles require the m3u-proxy to be configured. Please ensure M3U_PROXY_TOKEN is set.');
                                         }
                                     },
                                 ])
                                 ->inline(false)
-                                ->default(false),
+                                ->default(false)
+                                ->columnSpanFull(),
 
                             Grid::make()
                                 ->columns(1)
@@ -1265,6 +1272,66 @@ class PlaylistResource extends Resource implements CopilotResource
                                 ->visible(fn (Get $get): bool => (bool) $get('profiles_enabled'))
                                 ->inline(false)
                                 ->default(false),
+                            Toggle::make('profiles_redirect')
+                                ->label(__('Redirect Players to Provider'))
+                                ->hintIcon(
+                                    'heroicon-m-question-mark-circle',
+                                    tooltip: __('Instead of proxying, send each player straight to the provider using an account with a free slot. Streams do not pass through this server.')
+                                )
+                                ->helperText(__('Players connect to the provider directly. Stream proxy features (transcoding, sharing one connection between viewers, stopping the oldest stream) are not available.'))
+                                ->visible(fn (Get $get): bool => (bool) $get('profiles_enabled'))
+                                ->live()
+                                ->afterStateUpdated(fn (Set $set, $state) => $set('enable_proxy', ! $state))
+                                // Without proxy access Redirect is the only mode that pools accounts.
+                                // Disabled fields are not saved by default, and the forced value
+                                // also covers a tampered request.
+                                ->disabled(fn (): bool => ! auth()->user()->canUseProxy())
+                                ->dehydrated()
+                                ->dehydrateStateUsing(fn ($state): bool => ! auth()->user()->canUseProxy() || (bool) $state)
+                                ->inline(false)
+                                ->default(fn (): bool => ! auth()->user()->canUseProxy()),
+                        ]),
+
+                    Grid::make()
+                        ->columns(3)
+                        ->columnSpanFull()
+                        ->visible(fn (Get $get): bool => (bool) $get('profiles_enabled') && (bool) $get('profiles_redirect'))
+                        ->schema([
+                            Toggle::make('profiles_redirect_poll_provider')
+                                ->label(__('Poll Provider for Active Connections'))
+                                ->hintIcon(
+                                    'heroicon-m-question-mark-circle',
+                                    tooltip: __('Ask each account how many streams it is using before picking one. When off, every redirect counts as a busy stream for the hold time instead.')
+                                )
+                                ->helperText(__('Most accurate, but depends on the provider reporting active connections correctly.'))
+                                ->visible(fn (Get $get): bool => (bool) $get('xtream'))
+                                ->live()
+                                ->inline(false)
+                                ->default(true),
+                            TextInput::make('profiles_redirect_cache_seconds')
+                                ->label(__('Provider Count Cache (seconds)'))
+                                ->helperText(__('How long a provider\'s active connection count is reused before asking again.'))
+                                ->numeric()
+                                ->minValue(1)
+                                ->maxValue(300)
+                                ->placeholder('10')
+                                ->default(10)
+                                ->required()
+                                ->visible(fn (Get $get): bool => (bool) $get('xtream') && (bool) $get('profiles_redirect_poll_provider')),
+                            TextInput::make('profiles_redirect_hold_seconds')
+                                ->label(__('Connection Hold (seconds)'))
+                                ->helperText(__('How long each redirect counts as a busy stream. A new stream from the same player replaces its previous one.'))
+                                ->numeric()
+                                ->minValue(1)
+                                ->maxValue(86400)
+                                ->placeholder('3600')
+                                ->default(3600)
+                                ->required()
+                                ->visible(fn (Get $get): bool => ! $get('xtream') || ! $get('profiles_redirect_poll_provider')),
+                            Callout::make(__('Redirect Mode Warning'))
+                                ->warning()
+                                ->description(__('Players receive the provider account\'s username and password in the stream URL, and the provider sees each account used from your viewers\' own IP addresses. Some providers ban accounts that are shared this way.'))
+                                ->columnSpanFull(),
                         ]),
 
                     Fieldset::make(__('Primary Profile'))
@@ -1272,7 +1339,11 @@ class PlaylistResource extends Resource implements CopilotResource
                         ->visible(fn (Get $get): bool => $get('profiles_enabled'))
                         ->schema([
                             Callout::make(__('Primary Account'))
-                                ->description(function (?Playlist $record): string {
+                                ->description(function (?Playlist $record, Get $get): string {
+                                    if (! $get('xtream')) {
+                                        return static::describeM3uPrimaryProfile($record, $get('url'));
+                                    }
+
                                     if (! $record || ! $record->xtream_config) {
                                         return 'Configure Xtream credentials above first.';
                                     }
@@ -1289,6 +1360,19 @@ class PlaylistResource extends Resource implements CopilotResource
 
                                     return "Username: {$username} (Profile will be created when saved)";
                                 }),
+
+                            TextInput::make('primary_profile_max_streams')
+                                ->label(__('Primary Max Streams'))
+                                ->numeric()
+                                ->minValue(1)
+                                ->default(1)
+                                ->helperText(__('Concurrent streams this account allows. M3U providers cannot be queried for this, so set it manually.'))
+                                ->dehydrated(false)
+                                ->afterStateHydrated(function (TextInput $component, ?Playlist $record): void {
+                                    $component->state($record?->primaryProfile()?->max_streams ?? 1);
+                                })
+                                ->visible(fn (Get $get): bool => ! $get('xtream'))
+                                ->columnSpan(1),
 
                             Actions::make([
                                 Action::make('test_primary_profile')
@@ -1328,7 +1412,7 @@ class PlaylistResource extends Resource implements CopilotResource
                                             ];
                                         }
 
-                                        $result = ProfileService::testCredentials($xtreamConfig);
+                                        $result = ProfileService::testCredentials($xtreamConfig, $get('user_agent'), $get('disable_ssl_verification'));
 
                                         if ($result['valid']) {
                                             // If the primary profile exists, only update max_streams when not manually set
@@ -1357,7 +1441,9 @@ class PlaylistResource extends Resource implements CopilotResource
                                                 ->send();
                                         }
                                     }),
-                            ])->verticallyAlignEnd(),
+                            ])
+                                ->visible(fn (Get $get): bool => (bool) $get('xtream'))
+                                ->verticallyAlignEnd(),
                         ]),
 
                     Repeater::make('additional_profiles')
@@ -1371,24 +1457,38 @@ class PlaylistResource extends Resource implements CopilotResource
                                 ->columnSpan(2),
                             TextInput::make('url')
                                 ->extraInputAttributes(['class' => 'privacy-sensitive'])
-                                ->label(__('Provider URL'))
-                                ->placeholder(fn (Get $get, $livewire) => $livewire->getRecord()?->xtream_config['url'] ?? 'http://provider.com:port')
+                                ->label(fn (Get $get): string => $get('../../xtream') ? __('Provider URL') : __('Provider URL or M3U URL'))
+                                ->placeholder(fn (Get $get, $livewire) => $livewire->getRecord()?->xtream_config['url']
+                                    ?? $livewire->getRecord()?->primaryProfile()?->url
+                                    ?? 'http://provider.com:port')
                                 ->rules([new UrlIsAllowed])
-                                ->helperText(__('Leave blank to use the same provider as the primary account.'))
+                                ->helperText(fn (Get $get): string => $get('../../xtream')
+                                    ? __('Leave blank to use the same provider as the primary account.')
+                                    : __('Leave blank to use the same provider as the primary account. You can also paste this account\'s full M3U URL and its username and password will be filled in automatically.'))
                                 ->columnSpan(2),
                             TextInput::make('username')
                                 ->extraInputAttributes(['class' => 'privacy-sensitive'])
                                 ->label(__('Username'))
-                                ->required()
+                                // An M3U URL pasted into the URL field supplies the credentials itself
+                                ->required(fn (Get $get): bool => (bool) $get('../../xtream') || ! PlaylistProfile::parseM3uUrlCredentials($get('url')))
                                 ->live(onBlur: true)
                                 ->columnSpan(1),
                             TextInput::make('password')
                                 ->label(__('Password'))
                                 ->password()
                                 ->revealable()
-                                ->required(fn ($record) => $record === null) // Only required for new profiles
+                                ->required(fn ($record, Get $get) => $record === null // Only required for new profiles
+                                    && ((bool) $get('../../xtream') || ! PlaylistProfile::parseM3uUrlCredentials($get('url'))))
                                 ->dehydrated(fn ($state, $record) => filled($state) || $record === null) // Only save if filled or new
                                 ->dehydrateStateUsing(fn ($state, $record) => filled($state) ? $state : $record?->password)
+                                // The model hides `password` from attributesToArray(), which the relationship
+                                // repeater fills its items from, so load it explicitly or the reveal button has
+                                // nothing to show for a saved profile.
+                                ->afterStateHydrated(function (TextInput $component, $record, $state): void {
+                                    if (blank($state) && $record instanceof PlaylistProfile && filled($record->password)) {
+                                        $component->state($record->password);
+                                    }
+                                })
                                 ->placeholder(fn ($record) => $record?->password ? '••••••••' : null)
                                 ->live(onBlur: true)
                                 ->columnSpan(1),
@@ -1397,7 +1497,9 @@ class PlaylistResource extends Resource implements CopilotResource
                                 ->numeric()
                                 ->default(1)
                                 ->minValue(1)
-                                ->helperText(__('Use "Test" to auto-detect from provider.'))
+                                ->helperText(fn (Get $get): string => $get('../../xtream')
+                                    ? __('Use "Test" to auto-detect from provider.')
+                                    : __('Concurrent streams this account allows.'))
                                 ->columnSpan(1),
                             TextInput::make('priority')
                                 ->label(__('Priority'))
@@ -1426,6 +1528,8 @@ class PlaylistResource extends Resource implements CopilotResource
                                 ->icon('heroicon-o-signal')
                                 ->color('info')
                                 ->tooltip(__('Test credentials and auto-detect max connections'))
+                                // M3U providers expose no account API to test against
+                                ->visible(fn (Get $get): bool => (bool) $get('xtream'))
                                 ->action(function (array $arguments, Repeater $component, Get $get, Set $set, ?Playlist $record): void {
                                     // Get the item data directly from the repeater's state
                                     $itemKey = $arguments['item'];
@@ -1469,7 +1573,7 @@ class PlaylistResource extends Resource implements CopilotResource
                                         'password' => $password,
                                     ];
 
-                                    $result = ProfileService::testCredentials($testConfig);
+                                    $result = ProfileService::testCredentials($testConfig, $get('user_agent'), $get('disable_ssl_verification'));
 
                                     if ($result['valid']) {
                                         $currentMax = $allItems[$itemKey]['max_streams'] ?? null;
@@ -1501,6 +1605,11 @@ class PlaylistResource extends Resource implements CopilotResource
                             $data['user_id'] = $record->user_id;
                             $data['playlist_id'] = $record->id;
 
+                            // M3U providers: no account API to test, only normalise the entered URL/credentials
+                            if (! $record->xtream) {
+                                return PlaylistProfile::normalizeM3uProfileInput($data);
+                            }
+
                             // Auto-test credentials and populate max_streams if not manually set or set to default
                             if (($data['max_streams'] ?? 1) <= 1 && ! empty($data['username']) && ! empty($data['password'])) {
                                 // Use profile URL if provided, otherwise use playlist URL
@@ -1511,7 +1620,7 @@ class PlaylistResource extends Resource implements CopilotResource
                                         'username' => $data['username'],
                                         'password' => $data['password'],
                                     ];
-                                    $result = ProfileService::testCredentials($testConfig);
+                                    $result = ProfileService::testCredentials($testConfig, $get('user_agent'), $get('disable_ssl_verification'));
                                     if ($result['valid'] && $result['max_connections'] > 1) {
                                         $data['max_streams'] = $result['max_connections'];
                                     }
@@ -1522,15 +1631,21 @@ class PlaylistResource extends Resource implements CopilotResource
                         })
                         ->mutateRelationshipDataBeforeSaveUsing(function (array $data, Get $get, $livewire, $record): array {
                             $playlist = $livewire->getRecord();
+                            $existingProfile = $record instanceof PlaylistProfile ? $record : null;
 
                             // If password is empty but we have an existing record, preserve the old password
-                            if (empty($data['password']) && $record instanceof PlaylistProfile) {
-                                $data['password'] = $record->password;
+                            if (empty($data['password']) && $existingProfile) {
+                                $data['password'] = $existingProfile->password;
                             }
 
                             // If URL is empty but we have an existing record, preserve the old URL
-                            if (empty($data['url']) && $record instanceof PlaylistProfile) {
-                                $data['url'] = $record->url;
+                            if (empty($data['url']) && $existingProfile) {
+                                $data['url'] = $existingProfile->url;
+                            }
+
+                            // M3U providers: no account API to test, only normalise the entered URL/credentials
+                            if (! $playlist->xtream) {
+                                return PlaylistProfile::normalizeM3uProfileInput($data, $existingProfile);
                             }
 
                             // Auto-test credentials and update max_streams if still at default
@@ -1543,7 +1658,7 @@ class PlaylistResource extends Resource implements CopilotResource
                                         'username' => $data['username'],
                                         'password' => $data['password'],
                                     ];
-                                    $result = ProfileService::testCredentials($testConfig);
+                                    $result = ProfileService::testCredentials($testConfig, $get('user_agent'), $get('disable_ssl_verification'));
                                     if ($result['valid'] && $result['max_connections'] > 1) {
                                         $data['max_streams'] = $result['max_connections'];
                                     }
@@ -2321,6 +2436,16 @@ class PlaylistResource extends Resource implements CopilotResource
                         )
                         ->default(false)
                         ->helperText(__('When enabled, series will be included in the M3U output. It is recommended to enable the "Fetch metadata" option when enabled.')),
+                    Toggle::make('preserve_series_metadata')
+                        ->label(__('Preserve local metadata'))
+                        ->inline(false)
+                        ->columnSpanFull()
+                        ->hintIcon(
+                            'heroicon-m-question-mark-circle',
+                            tooltip: __('New series, seasons and episodes still import normally, and removed ones are still cleaned up. Choosing "Overwrite Existing Metadata" on a metadata refresh replaces the stored values.')
+                        )
+                        ->default(false)
+                        ->helperText(__('Keeps stored details, artwork and episode data (manual edits or TMDB) on existing series during provider syncs. The provider only fills blank fields.')),
                 ])->hidden(fn (Get $get): bool => ! $get('xtream')),
 
             Section::make(__('VOD Processing'))
@@ -2357,6 +2482,16 @@ class PlaylistResource extends Resource implements CopilotResource
                         )
                         ->default(false)
                         ->helperText(__('When enabled, VOD channels will be included in the M3U output.')),
+                    Toggle::make('preserve_vod_metadata')
+                        ->label(__('Preserve local metadata'))
+                        ->inline(false)
+                        ->columnSpanFull()
+                        ->hintIcon(
+                            'heroicon-m-question-mark-circle',
+                            tooltip: __('New movies still import normally, and removed ones are still cleaned up. Stream URLs keep updating so playback is unaffected.')
+                        )
+                        ->default(false)
+                        ->helperText(__('Keeps stored details, rating, year and added date (manual edits or TMDB) on existing movies during provider syncs.')),
                 ])->hidden(fn (Get $get): bool => ! $get('xtream')),
 
             Section::make(__('Media Server Sources'))
@@ -2378,24 +2513,44 @@ class PlaylistResource extends Resource implements CopilotResource
                 ])->hidden(fn (?Playlist $record): bool => $record !== null && $record->isMediaServerPlaylist()),
 
             Section::make(__('Auto-Merge Processing'))
-                ->description(__('Automatically merge channels with the same stream ID into failover relationships after sync'))
+                ->description(__('After each sync, link duplicates across your playlists as failovers. Turn on each type of content you want merged.'))
                 ->columnSpanFull()
                 ->collapsible()
                 ->collapsed($creating)
                 ->columns(2)
                 ->schema([
-                    Toggle::make('auto_merge_channels_enabled')
-                        ->label(__('Enable auto-merge after sync'))
-                        ->helperText(__('When enabled, channels with the same stream ID will be automatically merged with failover relationships after each sync.'))
+                    Fieldset::make(__('What to merge'))
                         ->columnSpanFull()
-                        ->live()
-                        ->inline(false)
-                        ->default(false),
+                        ->columns(3)
+                        ->schema([
+                            Toggle::make('auto_merge_channels_enabled')
+                                ->label(__('Live channels'))
+                                ->helperText(__('Match Live channels by stream ID.'))
+                                ->live()
+                                ->inline(false)
+                                ->default(false),
+                            Toggle::make('auto_merge_config.merge_vod')
+                                ->label(__('VOD channels'))
+                                ->helperText(__('Match movies by the VOD Merge key below.'))
+                                ->live()
+                                ->inline(false)
+                                ->default(false),
+                            Toggle::make('auto_merge_config.merge_series')
+                                ->label(__('Series'))
+                                ->helperText(__('Match series by TMDB or TVDB ID, then link their episodes.'))
+                                ->hintIcon(
+                                    'heroicon-m-question-mark-circle',
+                                    tooltip: __('Series without a TMDB or TVDB ID never match. Disabled series only get IDs when Auto-lookup scope (under TMDB Auto-lookup Settings) is All new or Both, or after Fetch TMDB Metadata, so check that for backup playlists. You can also link series by hand on the Series edit page. Disabled series used as failovers still have their episodes fetched.')
+                                )
+                                ->live()
+                                ->inline(false)
+                                ->default(false),
+                        ]),
 
-                    Fieldset::make(__('Merge source configuration'))
+                    Fieldset::make(__('Merge sources'))
                         ->columnSpanFull()
                         ->columns(2)
-                        ->hidden(fn (Get $get): bool => ! $get('auto_merge_channels_enabled'))
+                        ->hidden(fn (Get $get): bool => ! self::autoMergesAnything($get))
                         ->schema([
                             Select::make('auto_merge_config.preferred_playlist_id')
                                 ->label(__('Preferred Playlist (optional)'))
@@ -2403,10 +2558,10 @@ class PlaylistResource extends Resource implements CopilotResource
                                 ->searchable()
                                 ->columnSpanFull()
                                 ->placeholder(__('Use this playlist only'))
-                                ->helperText(__('If set, channels from this playlist will be prioritized as master during merge. Leave empty to only merge within this playlist.')),
+                                ->helperText(__('If set, channels, movies, and series from this playlist are preferred as master during merge. Leave empty to prefer this playlist.')),
                             Repeater::make('auto_merge_config.failover_playlists')
                                 ->label(__('Additional Failover Playlists (optional)'))
-                                ->helperText(__('Select additional playlists to include as failover sources. Leave empty to only merge channels within this playlist.'))
+                                ->helperText(__('Playlists to take failovers from, in order. Leave empty to only merge duplicates within this playlist.'))
                                 ->reorderable()
                                 ->reorderableWithButtons()
                                 ->simple(
@@ -2423,10 +2578,27 @@ class PlaylistResource extends Resource implements CopilotResource
                                 ->defaultItems(0),
                         ]),
 
-                    Fieldset::make(__('Merge behavior'))
+                    Fieldset::make(__('VOD matching'))
                         ->columnSpanFull()
                         ->columns(2)
-                        ->hidden(fn (Get $get): bool => ! $get('auto_merge_channels_enabled'))
+                        ->hidden(fn (Get $get): bool => ! $get('auto_merge_config.merge_vod'))
+                        ->schema([
+                            Select::make('auto_merge_config.merge_key')
+                                ->label(__('VOD Merge key'))
+                                ->options([
+                                    'stream_id' => 'Stream ID (default)',
+                                    'tmdb_id' => 'TMDB ID',
+                                ])
+                                ->default('stream_id')
+                                ->required()
+                                ->helperText(__('Use TMDB ID to merge the same movie across providers when stream IDs differ. VOD channels without a TMDB ID are skipped.'))
+                                ->columnSpanFull(),
+                        ]),
+
+                    Fieldset::make(__('Live and VOD merge behavior'))
+                        ->columnSpanFull()
+                        ->columns(2)
+                        ->hidden(fn (Get $get): bool => ! self::autoMergesChannels($get))
                         ->schema([
                             TagsInput::make('auto_merge_config.regex_patterns')
                                 ->label(__('Regex merge patterns'))
@@ -2437,15 +2609,6 @@ class PlaylistResource extends Resource implements CopilotResource
                                 )
                                 ->helperText(__('Regex patterns for failover grouping. Useful when the same channel has different names within and across providers.'))
                                 ->splitKeys(['Tab', 'Return']),
-                            Select::make('auto_merge_config.merge_key')
-                                ->label(__('VOD Merge key'))
-                                ->options([
-                                    'stream_id' => 'Stream ID (default)',
-                                    'tmdb_id' => 'TMDB ID',
-                                ])
-                                ->default('stream_id')
-                                ->required()
-                                ->helperText(__('Use TMDB ID to merge the same movie across providers when stream IDs differ. VOD channels without a TMDB ID are skipped.')),
                             Toggle::make('auto_merge_config.check_resolution')
                                 ->label(__('Prioritize by resolution'))
                                 ->inline(false)
@@ -2510,7 +2673,7 @@ class PlaylistResource extends Resource implements CopilotResource
                     Fieldset::make(__('Fallback matching for channels without IDs'))
                         ->columnSpanFull()
                         ->columns(2)
-                        ->hidden(fn (Get $get): bool => ! $get('auto_merge_channels_enabled'))
+                        ->hidden(fn (Get $get): bool => ! self::autoMergesChannels($get))
                         ->schema([
                             Toggle::make('auto_merge_config.fallback_name_matching_enabled')
                                 ->label(__('Enable name or alias fallback'))
@@ -2549,7 +2712,7 @@ class PlaylistResource extends Resource implements CopilotResource
                     Fieldset::make(__('Advanced Priority Scoring (optional)'))
                         ->columnSpanFull()
                         ->columns(2)
-                        ->hidden(fn (Get $get): bool => ! $get('auto_merge_channels_enabled'))
+                        ->hidden(fn (Get $get): bool => ! self::autoMergesChannels($get))
                         ->schema([
                             Select::make('auto_merge_config.prefer_codec')
                                 ->label(__('Preferred Codec'))
@@ -3311,9 +3474,11 @@ class PlaylistResource extends Resource implements CopilotResource
                         ->hint(fn (Get $get): string => $get('enable_proxy') ? 'Proxied' : 'Not proxied')
                         ->hintIcon(fn (Get $get): string => ! $get('enable_proxy') ? 'heroicon-m-lock-open' : 'heroicon-m-lock-closed')
                         ->live()
-                        ->helperText(fn (Get $get): string => $get('profiles_enabled')
-                            ? 'Proxy mode is required when Provider Profiles are enabled.'
-                            : 'When enabled, all streams will be proxied through the application. This allows for better compatibility with various clients and enables features such as stream limiting and output format selection.')
+                        ->helperText(fn (Get $get): string => match (true) {
+                            ! $get('profiles_enabled') => 'When enabled, all streams will be proxied through the application. This allows for better compatibility with various clients and enables features such as stream limiting and output format selection.',
+                            (bool) $get('profiles_redirect') => __('Proxy mode is off while Provider Profiles redirect players to the provider.'),
+                            default => 'Proxy mode is required when Provider Profiles are enabled.',
+                        })
                         ->disabled(fn (Get $get): bool => (bool) $get('profiles_enabled'))
                         ->dehydrated()
                         ->inline(false)
@@ -4062,6 +4227,51 @@ class PlaylistResource extends Resource implements CopilotResource
         ];
     }
 
+    /**
+     * Describe an M3U playlist's primary account for the Provider Profiles section.
+     *
+     * Before the profile exists the credentials are previewed from the M3U URL in
+     * the form, so the user can see what will be used when they save.
+     */
+    public static function describeM3uPrimaryProfile(?Playlist $record, ?string $formUrl): string
+    {
+        $primaryProfile = $record?->primaryProfile();
+
+        if ($primaryProfile) {
+            $credentials = filled($primaryProfile->username)
+                ? "Username: {$primaryProfile->username}"
+                : 'Credentials: parsed from each stream URL (none found in the M3U URL)';
+
+            return "{$credentials} | Max Streams: {$primaryProfile->max_streams}";
+        }
+
+        $credentials = PlaylistProfile::parseM3uUrlCredentials($formUrl);
+
+        return $credentials
+            ? "Username: {$credentials['username']} (Profile will be created when saved)"
+            : 'No credentials found in the M3U URL; they will be parsed from each stream URL instead (Profile will be created when saved)';
+    }
+
+    /**
+     * Create or sync an M3U playlist's primary profile when its form is saved.
+     *
+     * Xtream playlists get their primary profile from PlaylistListener; M3U ones get
+     * it here, only when a user saves the form with profiles enabled. The stream
+     * limit field is not a playlist column (it lives on the primary PlaylistProfile),
+     * so it is excluded from the saved form data and read from the raw form state.
+     *
+     * @param  array<string, mixed>  $rawFormState
+     */
+    public static function syncM3uPrimaryProfileFromForm(Playlist $record, array $rawFormState): void
+    {
+        $maxStreams = $rawFormState['primary_profile_max_streams'] ?? null;
+
+        ProfileService::ensureM3uPrimaryProfile(
+            $record,
+            is_numeric($maxStreams) ? (int) $maxStreams : null,
+        );
+    }
+
     public static function getFormSteps(): array
     {
         $wizard = [];
@@ -4150,6 +4360,22 @@ class PlaylistResource extends Resource implements CopilotResource
         }
 
         return $wizard;
+    }
+
+    /**
+     * Whether the auto-merge form has Live or VOD channel merging turned on.
+     */
+    private static function autoMergesChannels(Get $get): bool
+    {
+        return (bool) $get('auto_merge_channels_enabled') || (bool) $get('auto_merge_config.merge_vod');
+    }
+
+    /**
+     * Whether the auto-merge form has any content type turned on.
+     */
+    private static function autoMergesAnything(Get $get): bool
+    {
+        return self::autoMergesChannels($get) || (bool) $get('auto_merge_config.merge_series');
     }
 
     /**
