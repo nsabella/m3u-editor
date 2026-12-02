@@ -241,7 +241,7 @@ class VodResource extends Resource implements CopilotResource
                 ->label(__('Merge Enabled'))
                 ->disabled(fn (Channel $record): bool => (bool) $record->aio_integration_id)
                 ->tooltip(fn (Channel $record): ?string => $record->aio_integration_id ? __('AIOStreams-added VODs use their own internal failover mechanism and cannot be merged.') : null)
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             TextColumn::make('failovers_count')
                 ->label(__('Failovers'))
@@ -260,7 +260,7 @@ class VodResource extends Resource implements CopilotResource
                 ->label(__('Probe Enabled'))
                 ->disabled(fn (Channel $record): bool => (bool) $record->aio_integration_id)
                 ->tooltip(fn (Channel $record): ?string => $record->aio_integration_id ? __('AIOStreams-added VODs cannot be probed.') : null)
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             ProbeStatusColumn::make(),
             IconColumn::make('is_proxy_enabled')
@@ -311,7 +311,7 @@ class VodResource extends Resource implements CopilotResource
                         ->orderBy('stream_id_custom', $direction)
                         ->orderBy('stream_id', $direction);
                 })
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('title_custom')
                 ->label(__('Title'))
                 ->rules(['min:0', 'max:255'])
@@ -322,7 +322,7 @@ class VodResource extends Resource implements CopilotResource
                         ->orderBy('title_custom', $direction)
                         ->orderBy('title', $direction);
                 })
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('name_custom')
                 ->label(__('Name'))
                 ->rules(['min:0', 'max:255'])
@@ -349,13 +349,13 @@ class VodResource extends Resource implements CopilotResource
                 ->type('url')
                 ->placeholder(fn ($record) => $record->url)
                 ->searchable()
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('shift')
                 ->label(__('Time Shift'))
                 ->rules(['numeric', 'min:0'])
                 ->type('number')
                 ->placeholder(__('Time Shift'))
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             TextColumn::make('group')
                 ->hidden(fn () => ! $showGroup)
@@ -382,7 +382,7 @@ class VodResource extends Resource implements CopilotResource
                 ->label(__('EPG Shift'))
                 ->rules(['numeric'])
                 ->placeholder(__('EPG Shift'))
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             SelectColumn::make('logo_type')
                 ->label(__('Preferred Icon'))
@@ -391,7 +391,7 @@ class VodResource extends Resource implements CopilotResource
                     'epg' => 'EPG',
                 ])
                 ->sortable()
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextColumn::make('lang')
                 ->searchable()
                 ->toggleable(isToggledHiddenByDefault: true)
@@ -1718,12 +1718,13 @@ class VodResource extends Resource implements CopilotResource
                         )
                         ->columnSpan(1)
                         ->helperText(__('Gracenote station ID'))
-                        ->type('number')
+                        ->numeric()
                         ->rules(['numeric', 'min:0']),
                     TextInput::make('channel')
                         ->label(__('Channel No.'))
                         ->hint(__('tvg-chno'))
                         ->columnSpan(1)
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
                     TextInput::make('shift')
                         ->label(__('Time Shift'))
@@ -1732,7 +1733,7 @@ class VodResource extends Resource implements CopilotResource
                             'heroicon-m-question-mark-circle',
                             tooltip: __('Time-shift is features that enable you to access content that has already been broadcast or is currently being broadcast, but at a different time than the original schedule. Time-shift allows you to pause, rewind, or fast-forward live TV, giving you more control over your viewing experience. Your provider must support this feature for it to work.')
                         )
-                        ->type('number')
+                        ->integer()
                         ->placeholder(0)
                         ->columnSpan(1)
                         ->rules(['numeric', 'min:0']),
@@ -1922,7 +1923,7 @@ class VodResource extends Resource implements CopilotResource
                         )
                         ->columnSpan(1)
                         ->placeholder(__('0'))
-                        ->type('number')
+                        ->numeric()
                         ->helperText(__('Indicates the shift of the program schedule, use the values -2,-1,0,1,2,.. and so on.'))
                         ->rules(['nullable', 'numeric']),
                 ]),
@@ -1940,16 +1941,19 @@ class VodResource extends Resource implements CopilotResource
                         ->label(__('Year'))
                         ->helperText(__('The year of the VOD content.'))
                         ->placeholder(__('2000'))
+                        ->integer()
                         ->rules(['nullable', 'integer', 'digits:4']),
                     TextInput::make('rating')
                         ->label(__('Rating'))
                         ->helperText(__('10 based rating of the VOD content.'))
                         ->placeholder(__('8.7'))
+                        ->numeric()
                         ->rules(['nullable', 'numeric', 'max:10']),
                     TextInput::make('rating_5based')
                         ->label(__('Rating (5-based)'))
                         ->helperText(__('The rating of the VOD content on a scale of 0 to 5.'))
                         ->placeholder(__('5'))
+                        ->numeric()
                         ->rules(['nullable', 'numeric', 'min:0', 'max:5']),
 
                     // Info fields - Basic Details
@@ -1982,19 +1986,19 @@ class VodResource extends Resource implements CopilotResource
                         ->label(__('Duration (Seconds)'))
                         ->helperText(__('Duration in seconds.'))
                         ->placeholder(__('5400'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
                     TextInput::make('info.episode_run_time')
                         ->label(__('Episode Runtime'))
                         ->helperText(__('Episode runtime in minutes.'))
                         ->placeholder(__('45'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
                     TextInput::make('info.bitrate')
                         ->label(__('Bitrate'))
                         ->helperText(__('Video bitrate in kbps.'))
                         ->placeholder(__('5000'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
 
                     // Content Classification
@@ -2024,7 +2028,7 @@ class VodResource extends Resource implements CopilotResource
                         ->label(__('Kinopoisk Rating Count'))
                         ->helperText(__('Number of ratings on Kinopoisk.'))
                         ->placeholder(__('15000'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
 
                     // External IDs and URLs
@@ -2032,7 +2036,7 @@ class VodResource extends Resource implements CopilotResource
                         ->label(__('TMDB ID'))
                         ->helperText(__('The Movie Database ID.'))
                         ->placeholder(__('123456'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
                     TextInput::make('info.kinopoisk_url')
                         ->label(__('Kinopoisk URL'))
