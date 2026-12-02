@@ -3931,7 +3931,7 @@ class XtreamApiController extends Controller
             $query->forImdbId($imdbId);
         }
 
-        $favorites = $query->get(self::FAVORITE_COLUMNS);
+        $favorites = $query->orderBy('favorited_at')->orderBy('stream_id')->get(self::FAVORITE_COLUMNS);
 
         return response()->json($favorites);
     }
@@ -4130,6 +4130,8 @@ class XtreamApiController extends Controller
         }
 
         $favorites = ViewerFavorite::where('playlist_viewer_id', $viewer->id)
+            ->orderBy('favorited_at')
+            ->orderBy('stream_id')
             ->get(self::FAVORITE_COLUMNS);
 
         return response()->json($favorites);
