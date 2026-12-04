@@ -500,22 +500,35 @@ class DvrPostProcessorService
             return;
         }
 
-        // MP4 / MKV: use FFmpeg concat demuxer with stream copy
-        $concatListPath = $segmentDir.'/concat-list.txt';
+        // MP4 / MKV: concat via FFmpeg's HLS demuxer on a copy of the manifest with
+        // #EXT-X-ENDLIST appended. (Adding ENDLIST makes the demuxer treat the
+        // EVENT playlist as finished VOD, so it reads at full speed instead of
+        // waiting at the live edge.)
+        //
+        // The concat demuxer (-f concat over a plain file list) was tried here
+        // first, but it ignores #EXT-X-DISCONTINUITY. A capture whose input died
+        // mid-recording is restarted by the proxy in a fresh FFmpeg process with a
+        // fresh timestamp epoch (the playlist marks the point with DISCONTINUITY),
+        // so concatenating the file list bakes backward audio/video jumps into the
+        // output that stall every player. The HLS demuxer honours the
+        // discontinuities and offsets each epoch onto one continuous timeline; the
+        // outage itself remains a gap in content (unrecordable), which is correct.
+        $manifestCopyPath = $segmentDir.'/concat-manifest.m3u8';
         $logFile = $segmentDir.'/ffmpeg-concat.log';
 
-        $listContent = implode("\n", array_map(
-            fn (string $seg) => "file '".str_replace("'", "'\\''", "{$segmentDir}/{$seg}")."'",
-            $segments
-        ));
-        file_put_contents($concatListPath, $listContent);
+        $manifest = file_get_contents($m3u8Path);
+        if ($manifest === false) {
+            throw new Exception("Could not read HLS manifest: {$m3u8Path}");
+        }
+        if (! str_contains($manifest, '#EXT-X-ENDLIST')) {
+            $manifest = rtrim($manifest)."\n#EXT-X-ENDLIST\n";
+        }
+        file_put_contents($manifestCopyPath, $manifest);
 
         $args = [
             $ffmpegPath,
             '-y',
-            '-f', 'concat',
-            '-safe', '0',
-            '-i', $concatListPath,
+            '-i', $manifestCopyPath,
             '-c', 'copy',
         ];
 
@@ -542,8 +555,8 @@ class DvrPostProcessorService
 
         $exitCode = proc_close($process);
 
-        // Clean up concat list file
-        @unlink($concatListPath);
+        // Clean up manifest copy
+        @unlink($manifestCopyPath);
 
         if ($exitCode !== 0) {
             $log = file_exists($logFile) ? file_get_contents($logFile) : 'no log';
