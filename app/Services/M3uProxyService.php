@@ -964,77 +964,6 @@ class M3uProxyService
     }
 
     /**
-     * Delete the oldest active timeshift (catchup) stream belonging to a PlaylistAuth.
-     *
-     * Timeshift upstream URLs are recognizable by their `/timeshift/` path, so this needs
-     * no proxy-side support. Used by checkAndEnforceAuthStreamLimit() to implement
-     * latest-wins for catchup: a new catchup window supersedes the previous one instead
-     * of being blocked by it.
-     *
-     * @return int Number of streams deleted (0 or 1)
-     */
-    public static function stopOldestTimeshiftStreamForAuth(int $playlistAuthId): int
-    {
-        $service = new self;
-
-        if (empty($service->apiBaseUrl)) {
-            return 0;
-        }
-
-        try {
-            $response = Http::timeout(5)->acceptJson()
-                ->withHeaders($service->apiToken ? ['X-API-Token' => $service->apiToken] : [])
-                ->get($service->apiBaseUrl.'/streams/by-metadata', [
-                    'field' => 'playlist_auth_id',
-                    'value' => (string) $playlistAuthId,
-                    'active_only' => 'false', // include idle streams with no attached client
-                ]);
-
-            if (! $response->successful()) {
-                return 0;
-            }
-
-            // Items carry `url` (not original_url/current_url) and `last_access` (no created_at).
-            $candidates = collect($response->json('matching_streams') ?? [])
-                ->filter(fn (array $stream): bool => str_contains(
-                    mb_strtolower((string) ($stream['url'] ?? $stream['original_url'] ?? '')),
-                    '/timeshift/',
-                ))
-                ->sortBy(fn (array $stream) => $stream['last_access'] ?? $stream['created_at'] ?? '');
-
-            $oldest = $candidates->first();
-
-            if (! $oldest || empty($oldest['stream_id'])) {
-                return 0;
-            }
-
-            $deleted = (new self)->stopStream($oldest['stream_id']);
-
-            if ($deleted) {
-                self::invalidateMetadataCache('playlist_auth_id', (string) $playlistAuthId);
-
-                Log::debug('Stopped oldest timeshift stream to free per-auth capacity for new catchup window', [
-                    'playlist_auth_id' => $playlistAuthId,
-                    'stream_id' => $oldest['stream_id'],
-                    'stream_created_at' => $oldest['created_at'] ?? null,
-                ]);
-
-                return 1;
-            }
-
-            return 0;
-        } catch (Exception $e) {
-            Log::warning('Failed to stop oldest timeshift stream for auth', [
-                'playlist_auth_id' => $playlistAuthId,
-                'exception_class' => $e::class,
-                'exception_code' => $e->getCode(),
-            ]);
-
-            return 0;
-        }
-    }
-
-    /**
      * Enforce the per-profile connection limit for resolver backends (Streamlink / yt-dlp).
      *
      * When a stream profile has max_connections set, the total number of active proxy
@@ -1113,6 +1042,10 @@ class M3uProxyService
      *
      * Returns true if the new stream is allowed, false if it should be blocked.
      */
+    // FORK: the `$isTimeshiftRequest` parameter and the catchup branch inside
+    // stopOldestOnLimit below are fork-only (upstream has neither). The catchup
+    // eviction itself lives in App\Services\TimeshiftStreamEvictor so future
+    // merges of this hot file only need to keep this hook intact.
     private function checkAndEnforceAuthStreamLimit(int $playlistAuthId, ?int $excludeChannelId = null, bool $isTimeshiftRequest = false): bool
     {
         $auth = PlaylistAuth::find($playlistAuthId);
@@ -1139,7 +1072,7 @@ class M3uProxyService
                 // Latest-wins for catchup: retire the auth's oldest other timeshift stream
                 // (usually the previous programme window on this same channel) before
                 // touching anything else.
-                $deleted = self::stopOldestTimeshiftStreamForAuth($playlistAuthId);
+                $deleted = TimeshiftStreamEvictor::stopOldestTimeshiftStreamForAuth($playlistAuthId);
 
                 if ($deleted > 0) {
                     usleep(100000); // 100ms — allow proxy to clean up before re-counting
@@ -1581,6 +1514,7 @@ class M3uProxyService
         }
 
         // Per-PlaylistAuth stream limit check (only applies when proxy is in use)
+        // FORK: the third argument ($isTimeshiftRequest) is fork-only — upstream omits it.
         if ($playlistAuthId && ! $this->checkAndEnforceAuthStreamLimit($playlistAuthId, $id, $isTimeshiftRequest)) {
             abort(503, 'You have reached your maximum allowed concurrent streams.');
         }
@@ -1892,6 +1826,10 @@ class M3uProxyService
      * fresh on every request, so including it would make the key change every second and the
      * session would never be reused across a player's Range probes / reconnects. The catchup
      * window is fully identified by utc/timeshift_date + duration.
+     *
+     * FORK: upstream m3ue/m3u-editor still includes `lutc` in this key (see the upstream
+     * version of timeshiftSessionKey) — re-verify on every merge of m3ue/master that this
+     * exclusion survived; including it breaks catchup session reuse (a fresh key per probe).
      */
     private static function timeshiftSessionKey(Request $request, int $originalChannelId, string $originalPlaylistUuid, ?StreamProfile $profile, ?string $username): string
     {

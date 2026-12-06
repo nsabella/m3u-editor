@@ -500,6 +500,12 @@ class DvrPostProcessorService
             return;
         }
 
+        // FORK: this mp4/mkv concat path is discontinuity-aware only on the fork —
+        // upstream still uses the plain FFmpeg concat demuxer (ignores #EXT-X-DISCONTINUITY
+        // and bakes scrambled timelines into captures that had a mid-recording restart).
+        // Re-verify on every merge of m3ue/master. Protected by
+        // tests/Feature/DvrPostProcessorConcatTest.php.
+        //
         // MP4 / MKV: concat via FFmpeg's HLS demuxer on a copy of the manifest with
         // #EXT-X-ENDLIST appended. (Adding ENDLIST makes the demuxer treat the
         // EVENT playlist as finished VOD, so it reads at full speed instead of

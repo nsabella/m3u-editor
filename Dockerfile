@@ -235,6 +235,7 @@ RUN echo "@edge https://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/rep
     postgresql18-contrib \
     python3 \
     py3-pip \
+    # FORK: py3-lxml needed for streamlink's lxml dependency (upstream lacks it)
     py3-lxml \
     # PHP from Alpine edge until the 8.4.28 security release (phpAfterShell,
     # CVE-2026-126714 et al) is backported to 3.24. Every php84 package,

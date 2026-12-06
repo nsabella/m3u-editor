@@ -151,6 +151,9 @@ export HLS_BROADCAST_DIR="${HLS_BROADCAST_DIR:-${HLS_TEMP_DIR}}"
 # Cleans orphaned .ts segments left behind during programme transitions
 export BROADCAST_GC_ENABLED="${BROADCAST_GC_ENABLED:-true}"
 
+# FORK: the DVR resilience + idle-timeout env exports below (DVR_RESTART_WINDOW_SECONDS,
+# DVR_STALL_TIMEOUT_SECONDS, CLIENT_TIMEOUT, STREAM_TIMEOUT) are fork-only — upstream
+# m3ue/m3u-editor doesn't export them. Re-verify on every merge of m3ue/master.
 # DVR capture resilience (m3u-proxy BroadcastManager). The restart window is how
 # long the proxy keeps restarting FFmpeg after the upstream feed drops before
 # giving up and reporting broadcast_failed. 60s (proxy default) is shorter than
