@@ -1057,6 +1057,15 @@ class Channel extends Model
                 );
                 $movieDataUpdate = $movieData['movie_data'] ?? null;
 
+                // FORK: ids are TMDB-owned (TmdbEnrichment::PROVIDER_ID_KEYS).
+                // getTmdbId() falls back to movie_data, so provider-supplied
+                // ids must not survive here either.
+                if (is_array($movieDataUpdate)) {
+                    foreach (TmdbEnrichment::PROVIDER_ID_KEYS as $idKey) {
+                        unset($movieDataUpdate[$idKey]);
+                    }
+                }
+
                 // With local metadata authoritative, a refresh of an already-fetched title
                 // only fills what is still blank, and the stored added date stays put.
                 if ($playlist->preserve_vod_metadata && $this->last_metadata_fetch) {

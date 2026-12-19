@@ -112,7 +112,9 @@ it('scopes the eloquent query to the current user when not an admin', function (
 it('labels common TMDB source slugs', function () {
     expect(DynamicGroupResource::sourceLabelFor('vod')['trending'])->toBe(__('Trending'))
         ->and(DynamicGroupResource::sourceLabelFor('vod')['now_playing'])->toBe(__('In Theatres'))
-        ->and(DynamicGroupResource::sourceLabelFor('series')['tmdb_network'])->toBe(__('By TV Network'));
+        ->and(DynamicGroupResource::sourceLabelFor('series')['tmdb_network'])->toBe(__('By TV Network'))
+        ->and(DynamicGroupResource::sourceLabelFor('vod')[DynamicGroup::SOURCE_EVERYTHING_ELSE])->toBe(__('Everything Else'))
+        ->and(DynamicGroupResource::sourceLabelFor('series')[DynamicGroup::SOURCE_EVERYTHING_ELSE])->toBe(__('Everything Else'));
 
     // Unknown types fall through to the vod map.
     expect(DynamicGroupResource::sourceLabelFor('bogus'))->toBe(DynamicGroupResource::sourceLabelFor('vod'));

@@ -1324,3 +1324,118 @@ it('falls back to title results when a numeric ID does not exist', function () {
 
     expect(array_column($results, 'id'))->toBe([1973]);
 });
+
+it('strips trailing non-year parenthetical decoration before searching', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response([
+            'results' => [
+                [
+                    'id' => 604685,
+                    'title' => 'Den of Thieves 2: Pantera',
+                    'release_date' => '2025-01-10',
+                    'popularity' => 50.0,
+                ],
+            ],
+        ], 200),
+        'https://api.themoviedb.org/3/movie/604685/external_ids*' => Http::response([
+            'imdb_id' => 'tt22408160',
+        ], 200),
+    ]);
+
+    $service = new TmdbService($this->settings);
+    $result = $service->searchMovie('Den Of Thieves 2 Pantera (2025) (MULTI SUB)', 2025);
+
+    expect($result)->not->toBeNull()
+        ->and($result['tmdb_id'])->toBe(604685);
+
+    // The query sent to TMDB must carry neither the year nor the decoration.
+    Http::assertSent(function ($request) {
+        $query = $request->data()['query'] ?? null;
+
+        return str_contains($request->url(), '/search/movie')
+            && $query === 'Den Of Thieves 2 Pantera';
+    });
+});
+
+it('treats a 404 from the per-title watch-providers endpoint as "no providers"', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/tv/6172/watch/providers*' => Http::response(null, 404),
+    ]);
+
+    $service = new TmdbService($this->settings);
+
+    // A movie id stored on a series row 404s the tv endpoint; the pass must
+    // treat it as a permanent "not on any service" (not a transient failure)
+    // and cache it so weekly runs do not keep logging it.
+    expect($service->getTitleWatchProviderIds(6172, mediaType: 'tv'))->toBe([]);
+
+    Cache::flush();
+    expect($service->getTitleWatchProviderIds(6172, mediaType: 'tv'))->toBe([]);
+    Http::assertSentCount(2); // one request per call; the 404 itself is cached
+});
+
+it('strips trailing ALL-CAPS actor lists before searching', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response([
+            'results' => [
+                ['id' => 76170, 'title' => 'The Expendables 2', 'release_date' => '2012-08-08', 'popularity' => 30.0],
+            ],
+        ], 200),
+        'https://api.themoviedb.org/3/movie/76170/external_ids*' => Http::response(['imdb_id' => 'tt1764651'], 200),
+    ]);
+
+    $service = new TmdbService($this->settings);
+
+    // The job strips the provider prefix first (name-filter patterns); the
+    // service strips the year, quality token and actor list.
+    $result = $service->searchMovie(
+        'The Expendables 2 4K (2012) JASON STATHAM, JET LI, VAN DAMME, SYLVESTER STALLONE, ARNOLD SCHWARZENEGGER',
+        2012,
+    );
+
+    expect($result)->not->toBeNull()
+        ->and($result['tmdb_id'])->toBe(76170);
+
+    Http::assertSent(function ($request) {
+        $query = $request->data()['query'] ?? null;
+
+        return str_contains($request->url(), '/search/movie')
+            && $query === 'The Expendables 2';
+    });
+});
+
+it('keeps an all-caps title instead of stripping it to nothing', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response(['results' => []], 200),
+    ]);
+
+    $service = new TmdbService($this->settings);
+    $service->searchMovie('THE MATRIX', 1999);
+
+    Http::assertSent(function ($request) {
+        return str_contains($request->url(), '/search/movie')
+            && ($request->data()['query'] ?? null) === 'THE MATRIX';
+    });
+});
+
+it('strips a two-word ALL-CAPS actor suffix', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response([
+            'results' => [
+                ['id' => 12104, 'title' => 'Exodus', 'release_date' => '1960-12-15', 'popularity' => 10.0],
+            ],
+        ], 200),
+        'https://api.themoviedb.org/3/movie/12104/external_ids*' => Http::response(['imdb_id' => 'tt0053804'], 200),
+    ]);
+
+    $service = new TmdbService($this->settings);
+    $result = $service->searchMovie('Exodus (1960) PAUL NEWMAN', 1960);
+
+    expect($result)->not->toBeNull()
+        ->and($result['tmdb_id'])->toBe(12104);
+
+    Http::assertSent(function ($request) {
+        return str_contains($request->url(), '/search/movie')
+            && ($request->data()['query'] ?? null) === 'Exodus';
+    });
+});

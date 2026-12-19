@@ -83,6 +83,8 @@ class DynamicGroupResource extends Resource
             'upcoming' => __('Coming Soon'),
             'top_genre' => __('Top Genre'),
             'provider' => __('By Streaming Service'),
+            // FORK: overflow source (not in upstream).
+            DynamicGroup::SOURCE_EVERYTHING_ELSE => __('Everything Else'),
         ];
         $series = [
             'trending' => __('Trending'),
@@ -90,6 +92,7 @@ class DynamicGroupResource extends Resource
             'top_genre' => __('Top Genre'),
             'tmdb_network' => __('By TV Network'),
             'provider' => __('By Streaming Service'),
+            DynamicGroup::SOURCE_EVERYTHING_ELSE => __('Everything Else'),
         ];
 
         return $type === 'series' ? $series : $vod;

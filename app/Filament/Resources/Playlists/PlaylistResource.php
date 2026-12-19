@@ -58,6 +58,7 @@ use App\Rules\UrlSafeCredential;
 use App\Rules\ValidRegexPattern;
 use App\Services\CachedContentDispatchService;
 use App\Services\DateFormatService;
+use App\Services\DynamicGroupOverflowService;
 use App\Services\EpgCacheService;
 use App\Services\M3uProxyService;
 use App\Services\ProfileService;
@@ -3939,17 +3940,20 @@ class PlaylistResource extends Resource implements CopilotResource
                 ->default('week')
                 ->visible(fn (Get $get): bool => $get('source') === 'trending')
                 ->columnSpan(6),
-            Select::make('tmdb_params.pages')
+            // FORK: numeric input (upstream is a 1-10 select); the fork raises
+            // the cap to TMDB's 500-page ceiling so groups can hold a full
+            // service catalogue.
+            TextInput::make('tmdb_params.pages')
                 ->label(__('Pages to Fetch'))
                 ->hintIcon(
                     'heroicon-m-question-mark-circle',
-                    tooltip: __('TMDB paginates results ~20 per page. Increase this if items you expect (e.g. a recent theatrical release) aren\'t showing up - they may simply be on a later page than the default covers. Applies to all paginated sources (Trending, Popular, Now Playing, Upcoming, Top Genre).')
+                    tooltip: __('TMDB paginates results ~20 per page, so :max pages covers up to :items titles. Raise this to include a service\'s full catalogue (e.g. ~250 pages for Netflix US); each page is a TMDB API call, so very large values make the first sync slower. Applies to all paginated sources (Trending, Popular, Now Playing, Upcoming, Top Genre, By Streaming Service).', ['max' => TmdbService::MAX_DYNAMIC_GROUP_PAGES, 'items' => TmdbService::MAX_DYNAMIC_GROUP_PAGES * 20])
                 )
-                ->options(collect(range(1, TmdbService::MAX_DYNAMIC_GROUP_PAGES))->mapWithKeys(fn (int $pages): array => [
-                    $pages => __(':pages (~:items items)', ['pages' => $pages, 'items' => $pages * 20]),
-                ])->all())
+                ->numeric()
+                ->minValue(1)
+                ->maxValue(TmdbService::MAX_DYNAMIC_GROUP_PAGES)
                 ->default(3)
-                ->native(false)
+                ->visible(fn (Get $get): bool => $get('source') !== DynamicGroup::SOURCE_EVERYTHING_ELSE)
                 ->columnSpan(3),
             TextInput::make('name')
                 ->label(__('Category Name'))
@@ -3985,6 +3989,7 @@ class PlaylistResource extends Resource implements CopilotResource
                     'top_genre',
                     'provider',
                     'tmdb_network',
+                    DynamicGroup::SOURCE_EVERYTHING_ELSE,
                 ], true) ? $nameSpan : 3),
             Fieldset::make(__('Caching'))
                 ->columnSpanFull()
@@ -4124,6 +4129,7 @@ class PlaylistResource extends Resource implements CopilotResource
         $base = [
             'error' => null,
             'type' => $type,
+            'overflow' => false,
             'tmdbTotal' => 0,
             'matched' => [],
             'matchedTotal' => 0,
@@ -4142,6 +4148,11 @@ class PlaylistResource extends Resource implements CopilotResource
         $tmdb = app(TmdbService::class);
         if (! $tmdb->isConfigured()) {
             return ['error' => __('TMDB is not configured. Add your TMDB API key in Settings → TMDB Integration.')] + $base;
+        }
+
+        // FORK: "Everything Else" overflow source preview (fork-only).
+        if ($source === DynamicGroup::SOURCE_EVERYTHING_ELSE) {
+            return self::getOverflowPreviewData($type, $record, $tmdb) + $base;
         }
 
         $results = $tmdb->collectDynamicGroupResults($type, $source, (array) ($rule['tmdb_params'] ?? []));
@@ -4181,6 +4192,56 @@ class PlaylistResource extends Resource implements CopilotResource
             'matchedTotal' => count($matched),
             'unmatched' => array_slice($unmatched, 0, 50),
             'unmatchedTotal' => count($unmatched),
+        ];
+    }
+
+    /**
+     * FORK: preview for the "Everything Else" overflow source (fork-only).
+     * There is no TMDB list to compare against — the members are the
+     * playlist's own items that no provider rule covers — so everything is
+     * reported as matched and nothing as unmatched.
+     *
+     * @return array{error: ?string, overflow: bool, tmdbTotal: int, matched: array<int, string>, matchedTotal: int, unmatched: array<int, array<string, mixed>>, unmatchedTotal: int}
+     */
+    protected static function getOverflowPreviewData(string $type, Playlist $record, TmdbService $tmdb): array
+    {
+        // FORK: overflow preview uses the same fork-only service as the sync.
+        $overflowService = app(DynamicGroupOverflowService::class);
+        $excludedTmdbIds = $overflowService->excludedTmdbIds($record, $type, $tmdb);
+
+        $query = $type === 'vod'
+            ? Channel::query()->where('playlist_id', $record->id)->where('is_vod', true)
+            : Series::query()->where('playlist_id', $record->id);
+
+        if ($excludedTmdbIds !== []) {
+            $query->where(function ($query) use ($excludedTmdbIds): void {
+                $query->whereNull('tmdb_id')->orWhereNotIn('tmdb_id', $excludedTmdbIds);
+            });
+        }
+
+        // FORK: hide titles the verification pass already placed on a service.
+        $verifiedItemIds = $overflowService->verifiedItemIds($record, $type);
+        if ($verifiedItemIds !== []) {
+            $query->whereNotIn('id', $verifiedItemIds);
+        }
+
+        // cursor() keeps memory flat; only the name columns are selected.
+        $matched = [];
+        foreach ($query->select($type === 'vod' ? ['id', 'name', 'name_custom'] : ['id', 'name'])->cursor() as $item) {
+            $matched[] = $type === 'vod'
+                ? ($item->name_custom ?? $item->name)
+                : $item->name;
+        }
+        sort($matched, SORT_NATURAL | SORT_FLAG_CASE);
+
+        return [
+            'error' => null,
+            'overflow' => true,
+            'tmdbTotal' => count($matched),
+            'matched' => array_slice($matched, 0, 50),
+            'matchedTotal' => count($matched),
+            'unmatched' => [],
+            'unmatchedTotal' => 0,
         ];
     }
 

@@ -10,17 +10,27 @@
                 {{ trans_choice(':count entry matched|:count entries matched', $matchedTotal, ['count' => $matchedTotal]) }}
             </x-filament::badge>
             <span class="text-gray-500 dark:text-gray-400">
-                {{ __(':total titles returned by TMDB for this rule.', ['total' => $tmdbTotal]) }}
+                {{-- FORK: overflow ("Everything Else") wording, not in upstream. --}}
+                @if ($overflow ?? false)
+                    {{ __(':total entries in this playlist are not on a listed streaming service.', ['total' => $tmdbTotal]) }}
+                @else
+                    {{ __(':total titles returned by TMDB for this rule.', ['total' => $tmdbTotal]) }}
+                @endif
             </span>
         </div>
 
         @if ($matchedTotal === 0)
             <div class="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-gray-600 dark:border-white/10 dark:bg-gray-800/50 dark:text-gray-300">
-                {{
-                    $type === 'series'
-                    ? __('Entries match by TMDB ID. If your series are missing TMDB IDs, run a playlist sync with TMDB matching enabled first.')
-                    : __('Entries match by TMDB ID. If your VOD channels are missing TMDB IDs, run a playlist sync with TMDB matching enabled first.')
-                }}
+                {{-- FORK: overflow ("Everything Else") wording, not in upstream. --}}
+                @if ($overflow ?? false)
+                    {{ __('Every entry in this playlist is covered by one of your streaming service rules, so this group would be empty.') }}
+                @else
+                    {{
+                        $type === 'series'
+                        ? __('Entries match by TMDB ID. If your series are missing TMDB IDs, run a playlist sync with TMDB matching enabled first.')
+                        : __('Entries match by TMDB ID. If your VOD channels are missing TMDB IDs, run a playlist sync with TMDB matching enabled first.')
+                    }}
+                @endif
             </div>
         @else
             {{-- Matched entries --}}

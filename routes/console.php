@@ -39,6 +39,12 @@ Schedule::command('app:refresh-dynamic-groups')
     ->dailyAt('04:15')
     ->withoutOverlapping();
 
+// FORK: weekly per-title provider verification for "Everything Else" overflow
+// groups (TMDB's discover list misses titles it attributes to a service).
+Schedule::command('app:verify-dynamic-group-providers')
+    ->weeklyOn(1, '05:15')
+    ->withoutOverlapping();
+
 // Refresh media server integrations
 $inProcess('app:refresh-media-server-integrations')
     ->everyMinute();

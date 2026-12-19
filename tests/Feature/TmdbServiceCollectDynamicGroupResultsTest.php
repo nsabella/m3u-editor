@@ -207,28 +207,19 @@ it('collectDynamicGroupResults() defaults to 3 pages when pages param is absent 
     Http::assertSentCount(3); // default is 3 (unchanged from pre-fix behavior, but now actually loops)
 });
 
-it('collectDynamicGroupResults() caps pages at MAX_DYNAMIC_GROUP_PAGES = 10', function () {
+it('collectDynamicGroupResults() caps pages at MAX_DYNAMIC_GROUP_PAGES = 500', function () {
     Http::fake([
-        'api.themoviedb.org/3/trending/movie/week*' => Http::sequence()
-            ->push(trendingPageResponse([701]), 200)
-            ->push(trendingPageResponse([702]), 200)
-            ->push(trendingPageResponse([703]), 200)
-            ->push(trendingPageResponse([704]), 200)
-            ->push(trendingPageResponse([705]), 200)
-            ->push(trendingPageResponse([706]), 200)
-            ->push(trendingPageResponse([707]), 200)
-            ->push(trendingPageResponse([708]), 200)
-            ->push(trendingPageResponse([709]), 200)
-            ->push(trendingPageResponse([710]), 200)
-            // If the cap is broken, the 11th push would fire.
-            ->push(trendingPageResponse([711]), 200),
+        // Every page returns the same id, so the result set dedupes to one
+        // entry — the assertion that matters is the request count.
+        'api.themoviedb.org/3/trending/movie/week*' => Http::response(trendingPageResponse([701]), 200),
     ]);
 
     $service = app(TmdbService::class);
-    $results = $service->collectDynamicGroupResults('vod', 'trending', ['pages' => 99]); // way over cap
+    $results = $service->collectDynamicGroupResults('vod', 'trending', ['pages' => 100000]); // way over cap
 
-    expect($results)->toHaveCount(10);
-    Http::assertSentCount(10);
+    expect(TmdbService::MAX_DYNAMIC_GROUP_PAGES)->toBe(500)
+        ->and($results)->toHaveCount(1);
+    Http::assertSentCount(500);
 });
 
 it('collectDynamicGroupResults() trending respects time_window param (day vs week)', function () {

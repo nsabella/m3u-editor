@@ -567,3 +567,172 @@ it('does not dispatch QueueDynamicGroupCacheDownloads when the rule has caching 
     expect(DynamicGroup::where('playlist_id', $this->playlist->id)->count())->toBe(1);
     Bus::assertNotDispatched(QueueDynamicGroupCacheDownloads::class);
 });
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Job: everything_else overflow source
+// ──────────────────────────────────────────────────────────────────────────────
+
+it('builds the everything_else overflow group from items no provider rule covers', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/discover/movie*' => Http::response([
+            'results' => [
+                ['id' => 100, 'title' => 'On Netflix', 'release_date' => '2024-01-01'],
+            ],
+            'total_pages' => 1,
+        ], 200),
+    ]);
+
+    $onNetflix = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'tmdb_id' => '100',
+        'name' => 'Netflix Movie',
+    ]);
+    $unlisted = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'tmdb_id' => '200',
+        'name' => 'Unlisted Movie',
+    ]);
+    $noTmdb = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'tmdb_id' => null,
+        'name' => 'No TMDB Movie',
+    ]);
+
+    $this->playlist->update([
+        'dynamic_groups_config' => [
+            [
+                'enabled' => true,
+                'type' => 'vod',
+                'source' => 'provider',
+                'name' => 'Netflix',
+                'tmdb_params' => ['pages' => 1, 'region' => 'US', 'provider_id' => 8],
+            ],
+            [
+                'enabled' => true,
+                'type' => 'vod',
+                'source' => DynamicGroup::SOURCE_EVERYTHING_ELSE,
+                'name' => 'Other Services',
+                'tmdb_params' => [],
+            ],
+        ],
+    ]);
+
+    // discoverMovies() is cached (30 min) — flush so the fake is observable.
+    Cache::flush();
+
+    (new SyncDynamicGroups(playlistId: $this->playlist->id))->handle();
+
+    $overflow = DynamicGroup::where('playlist_id', $this->playlist->id)
+        ->where('source', DynamicGroup::SOURCE_EVERYTHING_ELSE)
+        ->first();
+
+    expect($overflow)->not->toBeNull()
+        ->and($overflow->name)->toBe('Other Services')
+        ->and($overflow->last_synced_at)->not->toBeNull()
+        ->and($overflow->channels()->pluck('channels.id')->sort()->values()->all())
+        ->toBe(collect([$unlisted->id, $noTmdb->id])->sort()->values()->all())
+        ->and($overflow->channels()->pluck('channels.id'))->not->toContain($onNetflix->id);
+});
+
+it('includes every item in everything_else when there are no provider rules', function () {
+    $first = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'tmdb_id' => '100',
+    ]);
+    $second = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'tmdb_id' => null,
+    ]);
+
+    $this->playlist->update([
+        'dynamic_groups_config' => [[
+            'enabled' => true,
+            'type' => 'vod',
+            'source' => DynamicGroup::SOURCE_EVERYTHING_ELSE,
+            'name' => 'Other Services',
+            'tmdb_params' => [],
+        ]],
+    ]);
+
+    (new SyncDynamicGroups(playlistId: $this->playlist->id))->handle();
+
+    $overflow = DynamicGroup::where('playlist_id', $this->playlist->id)->firstOrFail();
+
+    expect($overflow->channels()->pluck('channels.id')->sort()->values()->all())
+        ->toBe(collect([$first->id, $second->id])->sort()->values()->all());
+});
+
+it('drops a member from everything_else once a provider rule starts covering it', function () {
+    $channel = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'tmdb_id' => '100',
+    ]);
+
+    $this->playlist->update([
+        'dynamic_groups_config' => [[
+            'enabled' => true,
+            'type' => 'vod',
+            'source' => DynamicGroup::SOURCE_EVERYTHING_ELSE,
+            'name' => 'Other Services',
+            'tmdb_params' => [],
+        ]],
+    ]);
+
+    (new SyncDynamicGroups(playlistId: $this->playlist->id))->handle();
+
+    $overflow = DynamicGroup::where('playlist_id', $this->playlist->id)->firstOrFail();
+    expect($overflow->channels()->count())->toBe(1);
+
+    // Add a provider rule that covers the item, then re-sync.
+    Http::fake([
+        'https://api.themoviedb.org/3/discover/movie*' => Http::response([
+            'results' => [
+                ['id' => 100, 'title' => 'Now On Netflix', 'release_date' => '2024-01-01'],
+            ],
+            'total_pages' => 1,
+        ], 200),
+    ]);
+    Cache::flush();
+
+    $this->playlist->update([
+        'dynamic_groups_config' => [
+            [
+                'enabled' => true,
+                'type' => 'vod',
+                'source' => 'provider',
+                'name' => 'Netflix',
+                'tmdb_params' => ['pages' => 1, 'region' => 'US', 'provider_id' => 8],
+            ],
+            [
+                'enabled' => true,
+                'type' => 'vod',
+                'source' => DynamicGroup::SOURCE_EVERYTHING_ELSE,
+                'name' => 'Other Services',
+                'tmdb_params' => [],
+            ],
+        ],
+    ]);
+
+    (new SyncDynamicGroups(playlistId: $this->playlist->id))->handle();
+
+    $overflow->refresh();
+    expect($overflow->channels()->count())->toBe(0);
+});

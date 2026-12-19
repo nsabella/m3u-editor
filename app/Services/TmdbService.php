@@ -3,6 +3,8 @@
 namespace App\Services;
 
 use App\Settings\GeneralSettings;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -51,8 +53,12 @@ class TmdbService
      * Hard ceiling on the per-rule page count for dynamic-group list
      * collection. Each page is cached individually so this is mostly a
      * safety bound on TMDB API calls, not on member rows.
+     *
+     * FORK: raised from upstream's 10 to TMDB's own `page` ceiling (500) so
+     * a service group can hold its full catalogue; larger values are
+     * rejected by the API.
      */
-    public const MAX_DYNAMIC_GROUP_PAGES = 10;
+    public const MAX_DYNAMIC_GROUP_PAGES = 500;
 
     /**
      * Minimum title similarity (0-100) required for the year-only fallback match
@@ -1836,6 +1842,26 @@ class TmdbService
         // Remove year at end of title (will be extracted separately): "Atlas 2024" -> "Atlas"
         $title = preg_replace('/\s+\d{4}\s*$/', '', $title);
 
+        // FORK: remove any remaining trailing parenthetical groups that are
+        // not a year — provider decoration like "(MULTI SUB)",
+        // "(ITALIAN ENG-SUB)", "(FRENCH)", "(4K)" (parentheses stop the
+        // quality-token pass from matching cleanly, leaving the group
+        // behind). Looped so stacked groups ("(2025) (MULTI SUB)" after the
+        // year pass) all go.
+        while (preg_match('/\s*\((?!\d{4}\))[^()]*\)\s*$/u', $title)) {
+            $title = preg_replace('/\s*\((?!\d{4}\))[^()]*\)\s*$/u', ' ', $title);
+        }
+
+        // FORK: strip trailing ALL-CAPS actor lists providers append
+        // ("The Expendables 2 JASON STATHAM, JET LI, VAN DAMME", "Exodus
+        // PAUL NEWMAN"). Requires two or more uppercase words so single
+        // acronyms survive, and never empties the title (an all-caps title
+        // keeps its value).
+        $stripped = preg_replace('/\s+(?:[A-Z][A-Z\'&.\-]*[ ,]+){1,}[A-Z][A-Z\'&.\-]*\s*$/u', ' ', $title);
+        if ($stripped !== null && trim($stripped) !== '') {
+            $title = $stripped;
+        }
+
         // Remove or replace problematic apostrophes and special quotes
         // TMDB search often fails with apostrophes, so we remove them
         $title = str_replace("'", '', $title);  // Regular apostrophe
@@ -2666,16 +2692,21 @@ class TmdbService
             $this->waitForRateLimit();
 
             try {
-                $response = Http::timeout(15)->get(
-                    self::BASE_URL."/trending/{$mediaType}/{$timeWindow}",
-                    [
-                        'api_key' => $this->apiKey,
-                        'language' => $this->language,
-                        'page' => $page,
-                    ]
-                );
+                $response = Http::timeout(15)
+                    // FORK: retry + failure log (upstream has neither).
+                    ->retry(3, 500, throw: false)
+                    ->get(
+                        self::BASE_URL."/trending/{$mediaType}/{$timeWindow}",
+                        [
+                            'api_key' => $this->apiKey,
+                            'language' => $this->language,
+                            'page' => $page,
+                        ]
+                    );
 
                 if (! $response->successful()) {
+                    Log::warning('TMDB: getTrending page failed', ['page' => $page, 'status' => $response->status()]);
+
                     return [];
                 }
 
@@ -2709,13 +2740,18 @@ class TmdbService
             $this->waitForRateLimit();
 
             try {
-                $response = Http::timeout(15)->get(self::BASE_URL.'/movie/popular', [
-                    'api_key' => $this->apiKey,
-                    'language' => $this->language,
-                    'page' => $page,
-                ]);
+                $response = Http::timeout(15)
+                    // FORK: retry + failure log (upstream has neither).
+                    ->retry(3, 500, throw: false)
+                    ->get(self::BASE_URL.'/movie/popular', [
+                        'api_key' => $this->apiKey,
+                        'language' => $this->language,
+                        'page' => $page,
+                    ]);
 
                 if (! $response->successful()) {
+                    Log::warning('TMDB: getPopularMovies page failed', ['page' => $page, 'status' => $response->status()]);
+
                     return [];
                 }
 
@@ -2749,13 +2785,18 @@ class TmdbService
             $this->waitForRateLimit();
 
             try {
-                $response = Http::timeout(15)->get(self::BASE_URL.'/tv/popular', [
-                    'api_key' => $this->apiKey,
-                    'language' => $this->language,
-                    'page' => $page,
-                ]);
+                $response = Http::timeout(15)
+                    // FORK: retry + failure log (upstream has neither).
+                    ->retry(3, 500, throw: false)
+                    ->get(self::BASE_URL.'/tv/popular', [
+                        'api_key' => $this->apiKey,
+                        'language' => $this->language,
+                        'page' => $page,
+                    ]);
 
                 if (! $response->successful()) {
+                    Log::warning('TMDB: getPopularTv page failed', ['page' => $page, 'status' => $response->status()]);
+
                     return [];
                 }
 
@@ -2789,13 +2830,18 @@ class TmdbService
             $this->waitForRateLimit();
 
             try {
-                $response = Http::timeout(15)->get(self::BASE_URL.'/movie/upcoming', [
-                    'api_key' => $this->apiKey,
-                    'language' => $this->language,
-                    'page' => $page,
-                ]);
+                $response = Http::timeout(15)
+                    // FORK: retry + failure log (upstream has neither).
+                    ->retry(3, 500, throw: false)
+                    ->get(self::BASE_URL.'/movie/upcoming', [
+                        'api_key' => $this->apiKey,
+                        'language' => $this->language,
+                        'page' => $page,
+                    ]);
 
                 if (! $response->successful()) {
+                    Log::warning('TMDB: getUpcomingMovies page failed', ['page' => $page, 'status' => $response->status()]);
+
                     return [];
                 }
 
@@ -2831,13 +2877,18 @@ class TmdbService
             $this->waitForRateLimit();
 
             try {
-                $response = Http::timeout(15)->get(self::BASE_URL.'/movie/now_playing', [
-                    'api_key' => $this->apiKey,
-                    'language' => $this->language,
-                    'page' => $page,
-                ]);
+                $response = Http::timeout(15)
+                    // FORK: retry + failure log (upstream has neither).
+                    ->retry(3, 500, throw: false)
+                    ->get(self::BASE_URL.'/movie/now_playing', [
+                        'api_key' => $this->apiKey,
+                        'language' => $this->language,
+                        'page' => $page,
+                    ]);
 
                 if (! $response->successful()) {
+                    Log::warning('TMDB: getNowPlayingMovies page failed', ['page' => $page, 'status' => $response->status()]);
+
                     return [];
                 }
 
@@ -2971,13 +3022,18 @@ class TmdbService
             $this->waitForRateLimit();
 
             try {
-                $response = Http::timeout(15)->get(self::BASE_URL.'/discover/movie', array_merge([
-                    'api_key' => $this->apiKey,
-                    'language' => $this->language,
-                    'sort_by' => 'popularity.desc',
-                ], $params));
+                $response = Http::timeout(15)
+                    // FORK: retry + failure log (upstream has neither).
+                    ->retry(3, 500, throw: false)
+                    ->get(self::BASE_URL.'/discover/movie', array_merge([
+                        'api_key' => $this->apiKey,
+                        'language' => $this->language,
+                        'sort_by' => 'popularity.desc',
+                    ], $params));
 
                 if (! $response->successful()) {
+                    Log::warning('TMDB: discoverMovies page failed', ['page' => $params['page'] ?? null, 'status' => $response->status()]);
+
                     return ['results' => [], 'total_pages' => 0];
                 }
 
@@ -3023,13 +3079,18 @@ class TmdbService
             $this->waitForRateLimit();
 
             try {
-                $response = Http::timeout(15)->get(self::BASE_URL.'/discover/tv', array_merge([
-                    'api_key' => $this->apiKey,
-                    'language' => $this->language,
-                    'sort_by' => 'popularity.desc',
-                ], $params));
+                $response = Http::timeout(15)
+                    // FORK: retry + failure log (upstream has neither).
+                    ->retry(3, 500, throw: false)
+                    ->get(self::BASE_URL.'/discover/tv', array_merge([
+                        'api_key' => $this->apiKey,
+                        'language' => $this->language,
+                        'sort_by' => 'popularity.desc',
+                    ], $params));
 
                 if (! $response->successful()) {
+                    Log::warning('TMDB: discoverTv page failed', ['page' => $params['page'] ?? null, 'status' => $response->status()]);
+
                     return ['results' => [], 'total_pages' => 0];
                 }
 
@@ -3093,6 +3154,93 @@ class TmdbService
                 return [];
             }
         });
+    }
+
+    /**
+     * FORK: per-title flatrate provider ids for a movie or TV series in one
+     * region.
+     *
+     * The weekly VerifyDynamicGroupProviders pass uses this instead of the
+     * discover endpoint because discover does not return every title its own
+     * per-title watch-providers data attributes to a service (see
+     * DynamicGroupOverflowService). Returns null on failure so callers can
+     * distinguish "unknown" from "not on any service" ([]).
+     *
+     * Successful responses (including "no providers") are cached for a week —
+     * availability changes slowly and a verification pass is ~19k calls.
+     *
+     * @param  string  $mediaType  'movie' or 'tv'
+     * @return array<int, int>|null
+     */
+    public function getTitleWatchProviderIds(int $tmdbId, string $region = 'US', string $mediaType = 'movie'): ?array
+    {
+        if (! $this->isConfigured() || $tmdbId <= 0) {
+            return null;
+        }
+
+        $mediaType = $mediaType === 'tv' ? 'tv' : 'movie';
+        $cacheKey = "tmdb_title_watch_providers_{$mediaType}_{$tmdbId}_{$region}_{$this->language}";
+
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached)) {
+            return $cached;
+        }
+
+        $this->waitForRateLimit();
+
+        try {
+            // FORK: retry transient failures only (Laravel's retry() retries
+            // every failed response by default, which would triple a 404 —
+            // those are permanent wrong-id results, not transient errors).
+            $response = Http::timeout(15)
+                ->retry(3, 500, fn (\Throwable $e): bool => $e instanceof ConnectionException
+                    || ($e instanceof RequestException && in_array($e->response->status(), [429, 500, 502, 503, 504], true)), throw: false)
+                ->get(self::BASE_URL."/{$mediaType}/{$tmdbId}/watch/providers", [
+                    'api_key' => $this->apiKey,
+                ]);
+
+            if ($response->status() === 404) {
+                // The id does not exist for this media type (e.g. a movie id
+                // stored on a series row by a bad match). Permanent, so cache
+                // the empty result — otherwise every weekly run logs it again.
+                Log::info('TMDB: getTitleWatchProviderIds 404 (id not valid for media type)', [
+                    'tmdb_id' => $tmdbId,
+                    'media_type' => $mediaType,
+                ]);
+
+                Cache::put($cacheKey, [], now()->addWeek());
+
+                return [];
+            }
+
+            if (! $response->successful()) {
+                Log::warning('TMDB: getTitleWatchProviderIds failed', [
+                    'tmdb_id' => $tmdbId,
+                    'status' => $response->status(),
+                ]);
+
+                // Do not cache other failures — the next verification run retries.
+                return null;
+            }
+
+            $ids = collect($response->json("results.{$region}.flatrate", []))
+                ->pluck('provider_id')
+                ->map(fn ($id): int => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+
+            Cache::put($cacheKey, $ids, now()->addWeek());
+
+            return $ids;
+        } catch (\Exception $e) {
+            Log::warning('TMDB: getTitleWatchProviderIds error', [
+                'tmdb_id' => $tmdbId,
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
     }
 
     /**

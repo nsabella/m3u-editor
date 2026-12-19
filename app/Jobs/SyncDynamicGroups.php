@@ -9,6 +9,7 @@ use App\Models\DynamicGroupItemSnapshot;
 use App\Models\Playlist;
 use App\Models\Series;
 use App\Services\CachedContentDispatchService;
+use App\Services\DynamicGroupOverflowService;
 use App\Services\SyncPipelineService;
 use App\Services\TmdbService;
 use Illuminate\Contracts\Queue\ShouldBeUniqueUntilProcessing;
@@ -46,8 +47,14 @@ class SyncDynamicGroups implements ShouldBeUniqueUntilProcessing, ShouldQueue
 
     /**
      * The number of seconds the job can run before timing out.
+     *
+     * FORK: raised from 900. Rules can request up to MAX_DYNAMIC_GROUP_PAGES
+     * (500, also a fork change) pages each, and pages are fetched serially
+     * behind the TMDB rate limiter, so a playlist with several full-catalogue
+     * provider rules needs far longer than the upstream 10-page ceiling
+     * allowed for.
      */
-    public int $timeout = 900;
+    public int $timeout = 3600;
 
     /**
      * Upper bound on how long the unique lock is held, so a refresh that
@@ -265,6 +272,26 @@ class SyncDynamicGroups implements ShouldBeUniqueUntilProcessing, ShouldQueue
             return $group;
         }
 
+        // FORK: "Everything Else" overflow source (fork-only, not in upstream).
+        // The overflow group has no TMDB list of its own: membership is every
+        // playlist item not covered by the playlist's provider ("By Streaming
+        // Service") rules, computed locally by DynamicGroupOverflowService.
+        // An empty exclusion set is valid here (no provider rules), so this
+        // branch must run before the empty-TMDB-ids failure path below.
+        if ($source === DynamicGroup::SOURCE_EVERYTHING_ELSE) {
+            $group = DynamicGroup::updateOrCreate($identity, [...$attributes, 'last_synced_at' => now()]);
+
+            $this->replaceMembership(
+                $group,
+                $type,
+                app(DynamicGroupOverflowService::class)->membershipFor($playlist, $type, $tmdb),
+                $this->syncRunId,
+            );
+            $this->queueMemberCaching($group, $playlist);
+
+            return $group;
+        }
+
         $tmdbIds = $this->collectTmdbIds($tmdb, $type, $source, $params);
         $existingForTriple = DynamicGroup::where($identity)->first();
 
@@ -287,15 +314,25 @@ class SyncDynamicGroups implements ShouldBeUniqueUntilProcessing, ShouldQueue
 
         $this->syncMembership($group, $type, $playlist->id, $tmdbIds, $this->syncRunId);
 
-        // Rules that cache their members queue the downloads in their own
-        // job so a large series group can't hold up this pipeline phase.
+        $this->queueMemberCaching($group, $playlist);
+
+        return $group;
+    }
+
+    /**
+     * Rules that cache their members queue the downloads in their own job so
+     * a large group can't hold up this pipeline phase.
+     */
+    private function queueMemberCaching(DynamicGroup $group, Playlist $playlist): void
+    {
         $group->setRelation('playlist', $playlist);
         if (($group->cacheSettings()['enabled'] ?? false) && app(CachedContentDispatchService::class)->isEnabled()) {
             dispatch(new QueueDynamicGroupCacheDownloads($group->id));
         }
-
-        return $group;
     }
+
+    // FORK: overflow membership computation lives in
+    // app/Services/DynamicGroupOverflowService.php (fork-only file).
 
     /**
      * Resolve the TMDB id list for a single rule.
@@ -329,7 +366,6 @@ class SyncDynamicGroups implements ShouldBeUniqueUntilProcessing, ShouldQueue
      */
     private function syncMembership(DynamicGroup $group, string $type, int $playlistId, array $tmdbIds, ?int $syncRunId = null): void
     {
-        $morphClass = $type === 'vod' ? Channel::class : Series::class;
         // TMDB returns ids best-first; keep each id's first rank so members
         // list in TMDB order (trending rank, popularity, ...).
         $rankByTmdbId = [];
@@ -340,12 +376,40 @@ class SyncDynamicGroups implements ShouldBeUniqueUntilProcessing, ShouldQueue
         $tmdbIdByItemId = DynamicGroup::itemsMatchingTmdbIds($type, $playlistId, $tmdbIds)
             ->pluck('tmdb_id', 'id')
             ->all();
-        $itemIds = array_map('intval', array_keys($tmdbIdByItemId));
+
+        $itemIdToPosition = [];
+        foreach ($tmdbIdByItemId as $itemId => $tmdbId) {
+            $itemIdToPosition[(int) $itemId] = $rankByTmdbId[(string) $tmdbId] ?? 0;
+        }
+
+        $this->replaceMembership($group, $type, $itemIdToPosition, $syncRunId);
+    }
+
+    /**
+     * Replace a group's pivot rows with the given item id → position map.
+     * Set-based — never hydrates models.
+     *
+     * FORK: split out of syncMembership() so the fork-only overflow path
+     * (DynamicGroupOverflowService) can share the set-based rewrite instead
+     * of duplicating it. Upstream's syncMembership() body is otherwise
+     * unchanged; re-check this split when upstream touches it.
+     *
+     * @param  array<int, int>  $itemIdToPosition
+     */
+    private function replaceMembership(DynamicGroup $group, string $type, array $itemIdToPosition, ?int $syncRunId = null): void
+    {
+        $morphClass = $type === 'vod' ? Channel::class : Series::class;
+        $itemIds = array_keys($itemIdToPosition);
 
         // Remove stale membership — anything not in the freshly-computed set.
+        // FORK: rows confirmed by VerifyDynamicGroupProviders (verified_at)
+        // survive full-sync rewrites — TMDB's discover list does not return
+        // every title it attributes to the service, so deleting them here
+        // would undo the weekly verification pass.
         DB::table('dynamic_group_items')
             ->where('dynamic_group_id', $group->id)
             ->where('item_type', $morphClass)
+            ->whereNull('verified_at')
             ->whereNotIn('item_id', $itemIds ?: [0])
             ->delete();
 
@@ -372,7 +436,7 @@ class SyncDynamicGroups implements ShouldBeUniqueUntilProcessing, ShouldQueue
                     'dynamic_group_id' => $group->id,
                     'item_type' => $morphClass,
                     'item_id' => $id,
-                    'position' => $rankByTmdbId[(string) $tmdbIdByItemId[$id]] ?? 0,
+                    'position' => $itemIdToPosition[$id] ?? 0,
                 ], $chunk),
                 ['dynamic_group_id', 'item_type', 'item_id'],
                 ['position'],

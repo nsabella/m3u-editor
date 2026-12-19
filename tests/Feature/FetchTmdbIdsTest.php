@@ -2914,6 +2914,36 @@ it('keeps the TMDB lookup markers through a provider metadata refresh', function
         ->and(TmdbEnrichment::isEnriched(['tmdb_genre_checked' => true, 'tmdb_episodes_checked_at' => '2026-10-01T00:00:00+00:00']))->toBeFalse();
 });
 
+it('never takes provider-supplied ids on a metadata refresh', function () {
+    // FORK: ids are TMDB-owned; providers routinely send wrong ones.
+    $existing = ['tmdb_id' => 123, 'tvdb_id' => 456, 'plot' => 'TMDB plot.'];
+
+    $refreshed = TmdbEnrichment::preserveOnProviderRefresh($existing, [
+        'tmdb_id' => 999,
+        'tmdb' => 999,
+        'tvdb_id' => 888,
+        'imdb_id' => 'tt9999999',
+        'plot' => 'Provider plot.',
+    ]);
+
+    expect($refreshed)
+        ->toMatchArray(['tmdb_id' => 123, 'tvdb_id' => 456, 'plot' => 'Provider plot.'])
+        ->not->toHaveKey('tmdb')
+        ->not->toHaveKey('imdb_id');
+
+    // A brand-new row with no local metadata must not be seeded with the
+    // provider's ids either — enrichment searches by name instead.
+    $seeded = TmdbEnrichment::preserveOnProviderRefresh([], [
+        'tmdb_id' => 999,
+        'tmdb' => 999,
+        'plot' => 'Provider plot.',
+    ]);
+
+    expect($seeded)->toMatchArray(['plot' => 'Provider plot.'])
+        ->not->toHaveKey('tmdb_id')
+        ->not->toHaveKey('tmdb');
+});
+
 it('runs the series library-name genre check only once per series', function () {
     $series = Series::factory()->create([
         'playlist_id' => $this->playlist->id,

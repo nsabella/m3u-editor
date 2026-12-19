@@ -23,6 +23,16 @@ class TmdbEnrichment
     public const PROVIDER_ABSENT_KEYS = ['cast_list', 'clearlogo', 'related_tmdb', 'content_rating', 'networks', 'tmdb_certification', 'studios'];
 
     /**
+     * FORK: TMDB/TVDB/IMDB ids are TMDB-owned. IPTV providers routinely send
+     * wrong ids in their metadata payloads (ids for a different title, or ids
+     * that do not exist at all), and the enrichment job trusts an existing id
+     * without validating it. A provider refresh therefore must never replace a
+     * locally stored id, and must never seed one when none exists — the id
+     * columns/metadata keys are written by TMDB enrichment only.
+     */
+    public const PROVIDER_ID_KEYS = ['tmdb_id', 'tmdb', 'tvdb_id', 'tvdb', 'imdb_id', 'imdb'];
+
+    /**
      * FetchTmdbIds bookkeeping markers (genre already compared with TMDB, episodes last
      * looked up). Carried over a provider refresh like PROVIDER_ABSENT_KEYS, otherwise
      * every refresh would bring back the repeat TMDB lookups they exist to stop - but
@@ -106,11 +116,20 @@ class TmdbEnrichment
     {
         $existing = self::toArray($existing);
 
+        // FORK: drop provider-supplied ids before anything else — they are
+        // TMDB-owned (see PROVIDER_ID_KEYS). This also covers the new-row
+        // path below, where there is no local metadata to fall back on.
+        if ($incoming !== null) {
+            foreach (self::PROVIDER_ID_KEYS as $key) {
+                unset($incoming[$key]);
+            }
+        }
+
         if ($incoming === null || $existing === []) {
             return $incoming;
         }
 
-        foreach ([...self::PROVIDER_ABSENT_KEYS, ...self::TMDB_MARKER_KEYS] as $key) {
+        foreach ([...self::PROVIDER_ABSENT_KEYS, ...self::TMDB_MARKER_KEYS, ...self::PROVIDER_ID_KEYS] as $key) {
             if (array_key_exists($key, $existing) && ! array_key_exists($key, $incoming)) {
                 $incoming[$key] = $existing[$key];
             }

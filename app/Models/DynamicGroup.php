@@ -35,6 +35,15 @@ class DynamicGroup extends Model
      */
     public const XTREAM_CATEGORY_ID_OFFSET = 900_000_000;
 
+    /**
+     * FORK: rule source for the overflow group (not in upstream): every
+     * playlist item that is not on any of the playlist's "By Streaming
+     * Service" (provider) rules. Unlike the other sources it never calls
+     * TMDB for its own list — membership is computed locally during sync by
+     * DynamicGroupOverflowService from the union of the provider rules.
+     */
+    public const SOURCE_EVERYTHING_ELSE = 'everything_else';
+
     protected $fillable = [
         'playlist_id',
         'user_id',
