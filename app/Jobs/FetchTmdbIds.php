@@ -970,6 +970,25 @@ class FetchTmdbIds implements ShouldQueue
 
         // Only skip if we have IDs AND the metadata is populated
         $seriesMetadataArr = is_array($series->metadata) ? $series->metadata : [];
+
+        // FORK: legacy rows can carry the TMDB id only in the metadata array
+        // (provider-supplied ids were merged there before ids became TMDB-owned
+        // - see TmdbEnrichment::PROVIDER_ID_KEYS). Dynamic groups and the weekly
+        // provider verification read the tmdb_id column, so a validated legacy
+        // id is promoted into it. An id TMDB no longer knows is dropped so the
+        // search below can re-match the title.
+        if ($existingTmdbId && ! $series->tmdb_id) {
+            if ($tmdb->getTvSeriesDetails((int) $existingTmdbId) !== null) {
+                $series->update(['tmdb_id' => (int) $existingTmdbId]);
+            } else {
+                $metadata = $seriesMetadataArr;
+                unset($metadata['tmdb_id'], $metadata['tmdb'], $metadata['tmdb_search_failed']);
+                $series->update(['metadata' => $metadata]);
+                $seriesMetadataArr = $metadata;
+                $existingTmdbId = null;
+            }
+        }
+
         // related_tmdb is written by every full TMDB details fetch (see the VOD equivalent), so
         // series TMDB has no poster or overview for still count as enriched.
         // A DVR series' stand-in poster (see DvrLibraryFallback) doesn't count.

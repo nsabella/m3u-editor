@@ -293,6 +293,87 @@ it('preserves existing series rating when overwrite is false even if metadata is
     expect((float) $series->rating)->toBe(10.0);
 });
 
+it('promotes a legacy metadata TMDB id into the column when metadata is complete', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/tv/254630*' => Http::response([
+            'id' => 254630,
+            'name' => '12 12 12',
+            'overview' => 'A heist across three timelines.',
+            'poster_path' => '/heist.jpg',
+            'vote_average' => 7.0,
+        ], 200),
+    ]);
+
+    // Provider-supplied id lives only in the legacy metadata array (column null).
+    $series = Series::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'name' => 'EN - 12 12 12 (2026) (US)',
+        'tmdb_id' => null,
+        'plot' => 'Provider plot.',
+        'cover' => 'https://provider.example/cover.jpg',
+        'genre' => null,
+        'metadata' => ['tmdb' => '254630'],
+    ]);
+
+    (new TestableFetchTmdbIds(
+        vodChannelIds: null,
+        seriesIds: [$series->id],
+        overwriteExisting: false,
+        user: $this->user,
+    ))->handle(app(TmdbService::class));
+
+    expect($series->refresh()->tmdb_id)->toBe(254630);
+});
+
+it('drops a legacy metadata TMDB id TMDB no longer knows and re-searches', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/tv/999999*' => Http::response(['status_message' => 'Not found'], 404),
+        'https://api.themoviedb.org/3/search/tv*' => Http::response([
+            'results' => [
+                [
+                    'id' => 254630,
+                    'name' => '12 12 12',
+                    'first_air_date' => '2026-11-12',
+                    'popularity' => 50.0,
+                ],
+            ],
+        ], 200),
+        'https://api.themoviedb.org/3/tv/254630*' => Http::response([
+            'id' => 254630,
+            'name' => '12 12 12',
+            'overview' => 'A heist across three timelines.',
+            'poster_path' => '/heist.jpg',
+            'vote_average' => 7.0,
+        ], 200),
+    ]);
+
+    $series = Series::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'name' => 'EN - 12 12 12 (2026) (US)',
+        'release_date' => '2026-11-12',
+        'tmdb_id' => null,
+        'plot' => 'Provider plot.',
+        'cover' => 'https://provider.example/cover.jpg',
+        'genre' => null,
+        'metadata' => ['tmdb' => '999999', 'tmdb_search_failed' => true],
+    ]);
+
+    (new TestableFetchTmdbIds(
+        vodChannelIds: null,
+        seriesIds: [$series->id],
+        overwriteExisting: false,
+        user: $this->user,
+    ))->handle(app(TmdbService::class));
+
+    $series->refresh();
+
+    expect($series->tmdb_id)->toBe(254630)
+        ->and($series->metadata['tmdb'] ?? null)->toBeNull()
+        ->and($series->metadata['tmdb_search_failed'] ?? null)->toBeNull();
+});
+
 it('persists Series vote_count alongside rating', function () {
     Http::fake([
         'https://api.themoviedb.org/3/search/tv*' => Http::response([
