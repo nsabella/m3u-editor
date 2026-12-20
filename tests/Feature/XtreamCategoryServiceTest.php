@@ -313,6 +313,36 @@ it('maps member item ids to their dynamic Xtream category ids', function () {
         ->and($map)->not->toHaveKey($disabledSeries->id);
 });
 
+it('maps member item ids to their dynamic category ranks (FORK)', function () {
+    $groupA = DynamicGroup::create([
+        'playlist_id' => $this->playlist->id, 'user_id' => $this->user->id,
+        'type' => 'vod', 'source' => 'tmdb_keyword', 'name' => 'Christmas', 'sort_order' => 0, 'enabled' => true,
+    ]);
+    $groupB = DynamicGroup::create([
+        'playlist_id' => $this->playlist->id, 'user_id' => $this->user->id,
+        'type' => 'vod', 'source' => 'provider', 'name' => 'Netflix', 'sort_order' => 1, 'enabled' => true,
+    ]);
+
+    $member = Channel::factory()->for($this->playlist)->create([
+        'user_id' => $this->user->id, 'is_vod' => true, 'enabled' => true,
+    ]);
+    DB::table('dynamic_group_items')->insert([
+        ['dynamic_group_id' => $groupA->id, 'item_type' => Channel::class, 'item_id' => $member->id, 'position' => 3],
+        ['dynamic_group_id' => $groupB->id, 'item_type' => Channel::class, 'item_id' => $member->id, 'position' => 9],
+    ]);
+
+    $ranks = XtreamCategoryService::dynamicCategoryRanksByItem($this->playlist, isVod: true);
+    $categoryA = DynamicGroup::XTREAM_CATEGORY_ID_OFFSET + $groupA->id;
+    $categoryB = DynamicGroup::XTREAM_CATEGORY_ID_OFFSET + $groupB->id;
+
+    expect($ranks[$member->id][$categoryA])->toBe(3)
+        ->and($ranks[$member->id][$categoryB])->toBe(9);
+
+    // The ids map stays a projection of the same rows.
+    expect(XtreamCategoryService::dynamicCategoryIdsByItem($this->playlist, isVod: true)[$member->id])
+        ->toEqualCanonicalizing([$categoryA, $categoryB]);
+});
+
 it('constrains a query to one dynamic group\'s members', function () {
     $group = DynamicGroup::create([
         'playlist_id' => $this->playlist->id, 'user_id' => $this->user->id,

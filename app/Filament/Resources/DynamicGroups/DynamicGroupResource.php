@@ -83,6 +83,8 @@ class DynamicGroupResource extends Resource
             'upcoming' => __('Coming Soon'),
             'top_genre' => __('Top Genre'),
             'provider' => __('By Streaming Service'),
+            // FORK: keyword source (not in upstream).
+            'tmdb_keyword' => __('By TMDB Keyword'),
             // FORK: overflow source (not in upstream).
             DynamicGroup::SOURCE_EVERYTHING_ELSE => __('Everything Else'),
         ];
@@ -92,6 +94,8 @@ class DynamicGroupResource extends Resource
             'top_genre' => __('Top Genre'),
             'tmdb_network' => __('By TV Network'),
             'provider' => __('By Streaming Service'),
+            // FORK: keyword source (not in upstream).
+            'tmdb_keyword' => __('By TMDB Keyword'),
             DynamicGroup::SOURCE_EVERYTHING_ELSE => __('Everything Else'),
         ];
 

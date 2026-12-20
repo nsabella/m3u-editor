@@ -905,12 +905,15 @@ class XtreamApiController extends Controller
             // get_vod_categories get the ids stamped onto member rows —
             // see XtreamCategoryService::dynamicCategoryIdsByItem() for why
             // the full listing needs them.
-            $dynamicCategoryIdsByChannel = [];
-            if (! $isCustomPlaylist && $dynamicGroupId === null && $sourcePlaylist && ! $aliasFiltersVod) {
-                $dynamicCategoryIdsByChannel = XtreamCategoryService::dynamicCategoryIdsByItem($sourcePlaylist, isVod: true);
+            // FORK: also carries each membership's TMDB rank (position) so
+            // clients fetching the whole list can sort a dynamic category by
+            // its own popularity order (see dynamicCategoryRanksByItem()).
+            $dynamicRanksByChannel = [];
+            if (! $isCustomPlaylist && $dynamicGroupId === null && $sourcePlaylist instanceof Playlist && ! $aliasFiltersVod) {
+                $dynamicRanksByChannel = XtreamCategoryService::dynamicCategoryRanksByItem($sourcePlaylist, isVod: true);
             }
 
-            return response()->stream(function () use ($cursor, $playlist, $baseUrl, $isCustomPlaylist, $vodFileNameService, $categoryId, $dynamicGroupId, $dynamicCategoryIdsByChannel, $numberSequence, $categoryNumbers) {
+            return response()->stream(function () use ($cursor, $playlist, $baseUrl, $isCustomPlaylist, $vodFileNameService, $categoryId, $dynamicGroupId, $dynamicRanksByChannel, $numberSequence, $categoryNumbers) {
                 $num = 0;
                 echo '[';
                 $first = true;
@@ -962,6 +965,12 @@ class XtreamApiController extends Controller
                         ? ($categoryNumbers[$channel->id] ?? $vodChannelNo)
                         : $numberSequence->next($vodChannelNo);
 
+                    // FORK: this movie's rank inside each dynamic category it
+                    // belongs to (null when it has none), emitted below as
+                    // `dynamic_positions` so clients can order a dynamic
+                    // category by TMDB rank without a per-category request.
+                    $dynamicRanks = $dynamicRanksByChannel[(int) $channel->id] ?? null;
+
                     echo json_encode([
                         'num' => ChannelNumber::major($vodChannelNo),
                         'name' => $channel->title_custom ?? $channel->title,
@@ -979,8 +988,9 @@ class XtreamApiController extends Controller
                         'category_id' => $channelCategoryId,
                         'category_ids' => array_values(array_unique(array_merge(
                             [(int) $channelCategoryId],
-                            $dynamicCategoryIdsByChannel[(int) $channel->id] ?? [],
+                            $dynamicRanks !== null ? array_keys($dynamicRanks) : [],
                         ))),
+                        ...($dynamicRanks !== null ? ['dynamic_positions' => $dynamicRanks] : []),
                         'tmdb' => (string) $tmdb,
                         'tmdb_id' => (int) $tmdb,
                         'container_extension' => $channel->container_extension ?? 'mkv',
@@ -1092,12 +1102,14 @@ class XtreamApiController extends Controller
 
             // Dynamic-category membership for the listing — mirrors the
             // get_vod_streams wiring; see XtreamCategoryService::dynamicCategoryIdsByItem().
-            $dynamicCategoryIdsBySeries = [];
-            if (! $isCustomPlaylist && $dynamicGroupId === null && $sourcePlaylist && ! $aliasFiltersSeries) {
-                $dynamicCategoryIdsBySeries = XtreamCategoryService::dynamicCategoryIdsByItem($sourcePlaylist, isVod: false);
+            // FORK: ranks (not just ids) so clients can sort a dynamic
+            // category by its own TMDB order from the full listing.
+            $dynamicRanksBySeries = [];
+            if (! $isCustomPlaylist && $dynamicGroupId === null && $sourcePlaylist instanceof Playlist && ! $aliasFiltersSeries) {
+                $dynamicRanksBySeries = XtreamCategoryService::dynamicCategoryRanksByItem($sourcePlaylist, isVod: false);
             }
 
-            return response()->stream(function () use ($seriesIterable, $playlist, $baseUrl, $isCustomPlaylist, $tagUuid, $categoryId, $dynamicGroupId, $dynamicCategoryIdsBySeries) {
+            return response()->stream(function () use ($seriesIterable, $playlist, $baseUrl, $isCustomPlaylist, $tagUuid, $categoryId, $dynamicGroupId, $dynamicRanksBySeries) {
                 $num = 0;
                 echo '[';
                 $first = true;
@@ -1143,6 +1155,10 @@ class XtreamApiController extends Controller
                         $clearLogo = $clearLogo ? $this->proxyImageUrl($clearLogo, ImageProfile::TitleLogo) : null;
                     }
 
+                    // FORK: rank inside each dynamic category (see the VOD
+                    // listing's dynamic_positions).
+                    $dynamicRanks = $dynamicRanksBySeries[(int) $seriesItem->id] ?? null;
+
                     $seriesRow = [
                         'num' => $num,
                         'name' => $seriesItem->name,
@@ -1172,8 +1188,9 @@ class XtreamApiController extends Controller
                         'category_id' => $seriesCategoryId,
                         'category_ids' => array_values(array_unique(array_merge(
                             [(int) $seriesCategoryId],
-                            $dynamicCategoryIdsBySeries[(int) $seriesItem->id] ?? [],
+                            $dynamicRanks !== null ? array_keys($dynamicRanks) : [],
                         ))),
+                        ...($dynamicRanks !== null ? ['dynamic_positions' => $dynamicRanks] : []),
                     ];
 
                     // Transparent title logo (clearlogo). Absent on

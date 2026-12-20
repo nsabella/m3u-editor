@@ -48,6 +48,7 @@ use App\Models\MediaServerIntegration;
 use App\Models\Playlist;
 use App\Models\PlaylistAuth;
 use App\Models\PlaylistProfile;
+use App\Models\Series;
 use App\Models\SourceCategory;
 use App\Models\SourceGroup;
 use App\Models\StreamProfile;
@@ -3906,6 +3907,20 @@ class PlaylistResource extends Resource implements CopilotResource
                 ->required()
                 ->visible(fn (Get $get): bool => $get('source') === 'tmdb_network')
                 ->columnSpan(6),
+            // FORK: keyword source (not in upstream). TMDB keyword ids are not
+            // exposed through a picker endpoint, so this is a plain numeric id;
+            // find them at https://www.themoviedb.org/search/keyword.
+            TextInput::make('tmdb_params.keyword_id')
+                ->label(__('TMDB Keyword ID'))
+                ->numeric()
+                ->minValue(1)
+                ->required()
+                ->visible(fn (Get $get): bool => $get('source') === 'tmdb_keyword')
+                ->hintIcon(
+                    'heroicon-m-question-mark-circle',
+                    tooltip: __('A TMDB keyword id, e.g. 207317 for "Christmas". Search them at themoviedb.org/search/keyword; the id is the number in the keyword page URL.'),
+                )
+                ->columnSpan(6),
             Select::make('tmdb_params.provider_id')
                 ->label(__('Streaming Service'))
                 ->searchable()
@@ -3989,6 +4004,7 @@ class PlaylistResource extends Resource implements CopilotResource
                     'top_genre',
                     'provider',
                     'tmdb_network',
+                    'tmdb_keyword',
                     DynamicGroup::SOURCE_EVERYTHING_ELSE,
                 ], true) ? $nameSpan : 3),
             Fieldset::make(__('Caching'))

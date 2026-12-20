@@ -261,6 +261,65 @@ it('orders dynamic-group VOD streams by TMDB rank', function () {
 });
 
 // ──────────────────────────────────────────────────────────────────────────────
+// get_vod_streams full listing: FORK dynamic_positions rank map
+// ──────────────────────────────────────────────────────────────────────────────
+
+it('stamps each member\'s dynamic category ranks on the full VOD listing', function () {
+    $group = Group::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'type' => 'vod',
+        'name' => 'Group',
+    ]);
+
+    $member = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'group_id' => $group->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'title' => 'Member',
+    ]);
+    $outsider = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'group_id' => $group->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'title' => 'Outsider',
+    ]);
+
+    $dynA = DynamicGroup::create([
+        'playlist_id' => $this->playlist->id, 'user_id' => $this->user->id,
+        'type' => 'vod', 'source' => 'tmdb_keyword', 'name' => 'Christmas',
+        'sort_order' => 0, 'enabled' => true,
+    ]);
+    $dynB = DynamicGroup::create([
+        'playlist_id' => $this->playlist->id, 'user_id' => $this->user->id,
+        'type' => 'vod', 'source' => 'provider', 'name' => 'Netflix',
+        'sort_order' => 1, 'enabled' => true,
+    ]);
+    DB::table('dynamic_group_items')->insert([
+        ['dynamic_group_id' => $dynA->id, 'item_type' => Channel::class, 'item_id' => $member->id, 'position' => 5],
+        ['dynamic_group_id' => $dynB->id, 'item_type' => Channel::class, 'item_id' => $member->id, 'position' => 42],
+    ]);
+
+    $response = $this->get(dynCatXtreamUrl($this->username, $this->password, 'get_vod_streams'));
+    $response->assertOk();
+    $rows = collect(json_decode($response->streamedContent(), true))->keyBy('title');
+
+    $ranks = $rows['Member']['dynamic_positions'];
+    expect($ranks)->toHaveKey((string) $dynA->xtreamCategoryId())
+        ->and($ranks[(string) $dynA->xtreamCategoryId()])->toBe(5)
+        ->and($ranks[(string) $dynB->xtreamCategoryId()])->toBe(42)
+        ->and($rows['Member']['category_ids'])
+        ->toContain($dynA->xtreamCategoryId(), $dynB->xtreamCategoryId());
+
+    // Non-members carry no rank map at all.
+    expect($rows['Outsider'])->not->toHaveKey('dynamic_positions');
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
 // get_series_categories: dynamic category prepended + get_series filter
 // ──────────────────────────────────────────────────────────────────────────────
 

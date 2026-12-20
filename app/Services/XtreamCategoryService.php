@@ -343,6 +343,28 @@ class XtreamCategoryService
      */
     public static function dynamicCategoryIdsByItem(Playlist $sourcePlaylist, bool $isVod): array
     {
+        return array_map(
+            fn (array $ranks): array => array_keys($ranks),
+            self::dynamicCategoryRanksByItem($sourcePlaylist, $isVod),
+        );
+    }
+
+    /**
+     * FORK: map item id => [dynamic category id => TMDB rank (position)] for a
+     * source playlist's enabled dynamic groups of the given type.
+     *
+     * Same membership rules as dynamicCategoryIdsByItem() (enabled groups,
+     * enabled members), plus each row's `dynamic_group_items.position` — the
+     * rank SyncDynamicGroups wrote from TMDB's list order (popularity for the
+     * provider/keyword sources). Emitted on the full get_vod_streams /
+     * get_series rows as `dynamic_positions` so clients that fetch the whole
+     * list once can sort a dynamic category by its own rank; the per-category
+     * request already orders by it server-side.
+     *
+     * @return array<int, array<int, int>>
+     */
+    public static function dynamicCategoryRanksByItem(Playlist $sourcePlaylist, bool $isVod): array
+    {
         $itemType = $isVod ? Channel::class : Series::class;
         $itemTable = $isVod ? 'channels' : 'series';
 
@@ -358,11 +380,15 @@ class XtreamCategoryService
             ->where('dynamic_groups.enabled', true)
             ->where('dynamic_group_items.item_type', $itemType)
             ->where("{$itemTable}.enabled", true)
-            ->select(['dynamic_group_items.item_id', 'dynamic_group_items.dynamic_group_id'])
+            ->select([
+                'dynamic_group_items.item_id',
+                'dynamic_group_items.dynamic_group_id',
+                'dynamic_group_items.position',
+            ])
             ->cursor();
 
         foreach ($rows as $row) {
-            $map[(int) $row->item_id][] = DynamicGroup::XTREAM_CATEGORY_ID_OFFSET + (int) $row->dynamic_group_id;
+            $map[(int) $row->item_id][DynamicGroup::XTREAM_CATEGORY_ID_OFFSET + (int) $row->dynamic_group_id] = (int) $row->position;
         }
 
         return $map;

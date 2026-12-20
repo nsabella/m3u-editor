@@ -68,6 +68,33 @@ function trendingPageResponse(array $ids, string $mediaType = 'movie'): array
     ];
 }
 
+/**
+ * Build a fake discover page response (the shape discoverMovies()/discoverTv()
+ * normalize from).
+ *
+ * @param  array<int>  $ids
+ * @return array<string, mixed>
+ */
+function discoverPageResponse(array $ids, int $totalPages = 1): array
+{
+    return [
+        'page' => 1,
+        'results' => array_map(fn (int $id) => [
+            'id' => $id,
+            'title' => "Title {$id}",
+            'name' => "Title {$id}",
+            'overview' => '',
+            'poster_path' => null,
+            'backdrop_path' => null,
+            'release_date' => '2026-01-01',
+            'first_air_date' => '2026-01-01',
+            'vote_average' => 7.5,
+        ], $ids),
+        'total_pages' => $totalPages,
+        'total_results' => count($ids),
+    ];
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Phase 6 — getTrending() now respects $page
 // ────────────────────────────────────────────────────────────────────────────
@@ -220,6 +247,51 @@ it('collectDynamicGroupResults() caps pages at MAX_DYNAMIC_GROUP_PAGES = 500', f
     expect(TmdbService::MAX_DYNAMIC_GROUP_PAGES)->toBe(500)
         ->and($results)->toHaveCount(1);
     Http::assertSentCount(500);
+});
+
+it('collectDynamicGroupResults() tmdb_keyword maps to discover with with_keywords and loops pages', function () {
+    // FORK: keyword source (not in upstream) — e.g. "Christmas" = keyword 207317.
+    Http::fake([
+        'api.themoviedb.org/3/discover/movie*' => Http::sequence()
+            ->push(discoverPageResponse([901, 902], 2), 200)
+            ->push(discoverPageResponse([903], 2), 200),
+    ]);
+
+    $service = app(TmdbService::class);
+    $results = $service->collectDynamicGroupResults('vod', 'tmdb_keyword', ['keyword_id' => 207317, 'pages' => 2]);
+
+    expect(array_column($results, 'tmdb_id'))->toBe([901, 902, 903]);
+    Http::assertSentCount(2);
+
+    Http::assertSent(function ($request) {
+        parse_str(parse_url($request->url(), PHP_URL_QUERY), $params);
+
+        return str_contains($request->url(), '/discover/movie')
+            && ($params['with_keywords'] ?? null) === '207317';
+    });
+});
+
+it('collectDynamicGroupResults() tmdb_keyword uses discover/tv for series', function () {
+    Http::fake([
+        'api.themoviedb.org/3/discover/tv*' => Http::response(discoverPageResponse([911]), 200),
+    ]);
+
+    $service = app(TmdbService::class);
+    $results = $service->collectDynamicGroupResults('series', 'tmdb_keyword', ['keyword_id' => 207317, 'pages' => 1]);
+
+    expect($results)->toHaveCount(1)
+        ->and($results[0]['media_type'])->toBe('tv');
+    Http::assertSent(fn ($request) => str_contains($request->url(), '/discover/tv'));
+});
+
+it('collectDynamicGroupResults() tmdb_keyword without a keyword_id makes no requests', function () {
+    Http::fake();
+
+    $service = app(TmdbService::class);
+
+    expect($service->collectDynamicGroupResults('vod', 'tmdb_keyword', ['pages' => 3]))->toBe([])
+        ->and($service->collectDynamicGroupResults('vod', 'tmdb_keyword', ['keyword_id' => 0, 'pages' => 3]))->toBe([]);
+    Http::assertNothingSent();
 });
 
 it('collectDynamicGroupResults() trending respects time_window param (day vs week)', function () {

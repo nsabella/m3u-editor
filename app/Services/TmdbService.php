@@ -3253,7 +3253,7 @@ class TmdbService
      * so repeated calls (e.g. re-opening the preview) are cheap.
      *
      * @param  string  $type  'vod' or 'series'
-     * @param  string  $source  trending|popular|now_playing|upcoming|top_genre|tmdb_network|provider
+     * @param  string  $source  trending|popular|now_playing|upcoming|top_genre|tmdb_network|provider|tmdb_keyword
      * @param  array<string, mixed>  $params  The rule's tmdb_params
      * @return array<int, array<string, mixed>> Normalized discover results (tmdb_id, title, year, …)
      */
@@ -3343,6 +3343,26 @@ class TmdbService
                 $discoverParams = [
                     'with_watch_providers' => $providerId,
                     'watch_region' => $region,
+                ];
+                $results = $this->collectDiscoverPages(
+                    fn (int $p) => $type === 'series'
+                        ? $this->discoverTv($discoverParams + ['page' => $p])
+                        : $this->discoverMovies($discoverParams + ['page' => $p]),
+                    $pages,
+                );
+                break;
+
+            case 'tmdb_keyword':
+                // FORK: keyword-based discover source (not in upstream). TMDB models
+                // thematic collections that its genres cannot express as keywords —
+                // e.g. "Christmas" is keyword 207317. Ordered by TMDB's default
+                // discover sort (popularity.desc), like the provider source.
+                $keywordId = (int) ($params['keyword_id'] ?? 0);
+                if ($keywordId <= 0) {
+                    break;
+                }
+                $discoverParams = [
+                    'with_keywords' => $keywordId,
                 ];
                 $results = $this->collectDiscoverPages(
                     fn (int $p) => $type === 'series'
