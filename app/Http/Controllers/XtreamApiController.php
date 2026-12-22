@@ -984,6 +984,11 @@ class XtreamApiController extends Controller
                             $channel->info['vote_count'] ?? null
                         ),
                         'rating_5based' => $channel->rating_5based ?? 0,
+                        // FORK: movie genre as the stored comma-separated
+                        // string (TMDB names). Not part of the Xtream spec;
+                        // clients that don't know it ignore it, m3u-tv uses it
+                        // to build its genre filter.
+                        'genre' => (string) ($channel->info['genre'] ?? ''),
                         'added' => (string) ($channel->source_added_at ?? $channel->created_at)->timestamp,
                         'category_id' => $channelCategoryId,
                         'category_ids' => array_values(array_unique(array_merge(

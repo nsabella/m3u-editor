@@ -320,6 +320,45 @@ it('stamps each member\'s dynamic category ranks on the full VOD listing', funct
 });
 
 // ──────────────────────────────────────────────────────────────────────────────
+// get_vod_streams full listing: FORK genre passthrough
+// ──────────────────────────────────────────────────────────────────────────────
+
+it('exposes each movie\'s genre on the full VOD listing', function () {
+    $group = Group::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'type' => 'vod',
+        'name' => 'Group',
+    ]);
+
+    Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'group_id' => $group->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'title' => 'Tagged',
+        'info' => ['genre' => 'Action, Comedy'],
+    ]);
+    Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'group_id' => $group->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'title' => 'Untagged',
+        'info' => [],
+    ]);
+
+    $response = $this->get(dynCatXtreamUrl($this->username, $this->password, 'get_vod_streams'));
+    $response->assertOk();
+    $rows = collect(json_decode($response->streamedContent(), true))->keyBy('title');
+
+    expect($rows['Tagged']['genre'])->toBe('Action, Comedy')
+        ->and($rows['Untagged']['genre'])->toBe('');
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
 // get_series_categories: dynamic category prepended + get_series filter
 // ──────────────────────────────────────────────────────────────────────────────
 
