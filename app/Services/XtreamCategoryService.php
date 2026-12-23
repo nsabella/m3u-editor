@@ -304,7 +304,7 @@ class XtreamCategoryService
      * DynamicGroup::idFromXtreamCategoryId() decodes it again on the stream
      * endpoints.
      *
-     * @return array<int, array{category_id: string, category_name: string, parent_id: int, dynamic_source: string}>
+     * @return array<int, array{category_id: string, category_name: string, parent_id: int, dynamic_source: string, dynamic_time_window: string|null}>
      */
     public static function dynamicCategories(Playlist $sourcePlaylist, bool $isVod): array
     {
@@ -329,6 +329,13 @@ class XtreamCategoryService
                 // the "All" tab's popularity order. Unknown keys are ignored
                 // by standard Xtream clients.
                 'dynamic_source' => $dg->source,
+                // FORK: both trending rules share the `trending` source, so the
+                // TMDB window (day|week) is what tells a client which rank is
+                // "Trending Today" and which is "Trending This Week". Null for
+                // every other source.
+                'dynamic_time_window' => $dg->source === 'trending'
+                    ? (string) ($dg->tmdb_params['time_window'] ?? 'week')
+                    : null,
             ])
             ->all();
     }

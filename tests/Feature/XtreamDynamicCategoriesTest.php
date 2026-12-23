@@ -123,7 +123,39 @@ it('prepends enabled dynamic VOD categories to get_vod_categories', function () 
     // FORK: dynamic categories carry their rule source, so clients can find
     // the Popular group by role rather than by its user-chosen name.
     $dynCategory = collect($categories)->firstWhere('category_name', 'Trending Now');
-    expect($dynCategory['dynamic_source'] ?? null)->toBe('trending');
+    expect($dynCategory['dynamic_source'] ?? null)->toBe('trending')
+        // Trending rules also carry their TMDB window; day/week share the
+        // `trending` source, so the window is what distinguishes them.
+        ->and($dynCategory['dynamic_time_window'] ?? null)->toBe('week');
+});
+
+it('exposes the TMDB window on trending dynamic categories', function () {
+    $dynGroup = DynamicGroup::create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'type' => 'vod',
+        'source' => 'trending',
+        'name' => 'Trending Today',
+        'sort_order' => 0,
+        'enabled' => true,
+        'tmdb_params' => ['time_window' => 'day', 'pages' => 10],
+    ]);
+    $channel = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+    ]);
+    DB::table('dynamic_group_items')->insert([
+        'dynamic_group_id' => $dynGroup->id,
+        'item_type' => Channel::class,
+        'item_id' => $channel->id,
+    ]);
+
+    $response = $this->get(dynCatXtreamUrl($this->username, $this->password, 'get_vod_categories'));
+    $response->assertOk();
+
+    $dynCategory = collect($response->json())->firstWhere('category_name', 'Trending Today');
+    expect($dynCategory['dynamic_time_window'] ?? null)->toBe('day');
 });
 
 // ──────────────────────────────────────────────────────────────────────────────
