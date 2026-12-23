@@ -65,6 +65,16 @@ class DynamicGroupOverflowService
             ? Channel::query()->where('playlist_id', $playlist->id)->where('is_vod', true)
             : Series::query()->where('playlist_id', $playlist->id);
 
+        // FORK: DVR-created items belong to the DVR Recordings category only —
+        // they are never "everything else" and never join a dynamic group.
+        if ($type === 'vod') {
+            $query->whereNull('dvr_recording_id');
+        } else {
+            $query->where(function ($query): void {
+                $query->whereNull('import_batch_no')->orWhere('import_batch_no', '!=', 'dvr');
+            });
+        }
+
         if ($excludedTmdbIds !== []) {
             $query->where(function ($query) use ($excludedTmdbIds): void {
                 $query->whereNull('tmdb_id')->orWhereNotIn('tmdb_id', $excludedTmdbIds);

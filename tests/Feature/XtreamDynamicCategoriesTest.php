@@ -144,6 +144,7 @@ it('exposes the TMDB window on trending dynamic categories', function () {
         'user_id' => $this->user->id,
         'playlist_id' => $this->playlist->id,
         'is_vod' => true,
+        'enabled' => true,
     ]);
     DB::table('dynamic_group_items')->insert([
         'dynamic_group_id' => $dynGroup->id,

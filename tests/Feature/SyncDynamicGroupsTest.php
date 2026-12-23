@@ -6,6 +6,7 @@ use App\Enums\SyncRunStatus;
 use App\Jobs\QueueDynamicGroupCacheDownloads;
 use App\Jobs\SyncDynamicGroups;
 use App\Models\Channel;
+use App\Models\DvrRecording;
 use App\Models\DynamicGroup;
 use App\Models\Playlist;
 use App\Models\Series;
@@ -108,6 +109,97 @@ it('creates a DynamicGroup and attaches matching VOD channels for a trending rul
 
     // Only the two channels matching tmdb_id=100 should be attached.
     expect($group->channels()->count())->toBe(2);
+});
+
+it('never attaches DVR-created items to a dynamic group', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/trending/movie/week*' => Http::response([
+            'results' => [
+                ['id' => 100, 'title' => 'Recorded Movie', 'media_type' => 'movie', 'release_date' => '2024-01-01'],
+            ],
+        ], 200),
+    ]);
+
+    $libraryMovie = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'tmdb_id' => '100',
+    ]);
+    $recording = DvrRecording::factory()->create(['user_id' => $this->user->id]);
+    $dvrChannel = Channel::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'is_vod' => true,
+        'enabled' => true,
+        'tmdb_id' => '100',
+        'dvr_recording_id' => $recording->id,
+    ]);
+
+    $this->playlist->update([
+        'dynamic_groups_config' => [
+            [
+                'enabled' => true,
+                'type' => 'vod',
+                'source' => 'trending',
+                'name' => 'Trending Now',
+                'tmdb_params' => ['time_window' => 'week'],
+            ],
+        ],
+    ]);
+
+    (new SyncDynamicGroups(playlistId: $this->playlist->id))->handle();
+
+    $group = DynamicGroup::where('playlist_id', $this->playlist->id)->first();
+    $memberIds = $group->channels()->pluck('channels.id')->all();
+
+    expect($memberIds)->toContain($libraryMovie->id)
+        ->and($memberIds)->not->toContain($dvrChannel->id);
+});
+
+it('never attaches DVR-created series to a dynamic group', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/trending/tv/week*' => Http::response([
+            'results' => [
+                ['id' => 300, 'name' => 'Recorded Show', 'media_type' => 'tv', 'first_air_date' => '2024-01-01'],
+            ],
+        ], 200),
+    ]);
+
+    $librarySeries = Series::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'enabled' => true,
+        'tmdb_id' => '300',
+    ]);
+    $dvrSeries = Series::factory()->create([
+        'user_id' => $this->user->id,
+        'playlist_id' => $this->playlist->id,
+        'enabled' => true,
+        'tmdb_id' => '300',
+        'import_batch_no' => 'dvr',
+    ]);
+
+    $this->playlist->update([
+        'dynamic_groups_config' => [
+            [
+                'enabled' => true,
+                'type' => 'series',
+                'source' => 'trending',
+                'name' => 'Trending Now',
+                'tmdb_params' => ['time_window' => 'week'],
+            ],
+        ],
+    ]);
+
+    (new SyncDynamicGroups(playlistId: $this->playlist->id))->handle();
+
+    $group = DynamicGroup::where('playlist_id', $this->playlist->id)->first();
+    $memberIds = $group->series()->pluck('series.id')->all();
+
+    expect($memberIds)->toContain($librarySeries->id)
+        ->and($memberIds)->not->toContain($dvrSeries->id);
 });
 
 // ──────────────────────────────────────────────────────────────────────────────

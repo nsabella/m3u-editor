@@ -31,7 +31,9 @@ use Throwable;
  */
 class DvrVodIntegrationService
 {
-    private const DVR_CATEGORY_NAME = 'DVR Recordings';
+    // FORK: public so XtreamCategoryService can mark the DVR category in the
+    // category payload (clients keep it visible when provider groups are hidden).
+    public const DVR_CATEGORY_NAME = 'DVR Recordings';
 
     // Prepended to DVR movie channel titles and series display names so
     // recordings are visually grouped in clients. Applied at write time in

@@ -148,11 +148,20 @@ class DynamicGroup extends Model
             return Channel::query()
                 ->where('playlist_id', $playlistId)
                 ->where('is_vod', true)
+                // FORK: DVR recordings stay in the DVR Recordings category and
+                // are never classified into a dynamic group, even when their
+                // TMDB id appears on the rule's list.
+                ->whereNull('dvr_recording_id')
                 ->whereIn('tmdb_id', $tmdbIds);
         }
 
         return Series::query()
             ->where('playlist_id', $playlistId)
+            // FORK: DVR-created series (import_batch_no = 'dvr') are excluded
+            // for the same reason as DVR channels above.
+            ->where(function (Builder $query): void {
+                $query->whereNull('import_batch_no')->orWhere('import_batch_no', '!=', 'dvr');
+            })
             ->whereIn('tmdb_id', $tmdbIds);
     }
 

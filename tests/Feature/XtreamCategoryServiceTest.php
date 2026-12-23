@@ -100,6 +100,40 @@ it('lists a merged group once, in the parent sort slot, for group categories', f
         ->and($categories[0])->not->toHaveKey('_sort');
 });
 
+it('marks the DVR Recordings group category so clients can keep its tab', function () {
+    $dvr = Group::factory()->for($this->user)->for($this->playlist)->create([
+        'name' => 'DVR Recordings', 'name_internal' => 'DVR Recordings', 'type' => 'vod', 'sort_order' => 1,
+    ]);
+    $other = Group::factory()->for($this->user)->for($this->playlist)->create([
+        'name' => 'Netflix', 'name_internal' => 'Netflix', 'type' => 'vod', 'sort_order' => 2,
+    ]);
+    Channel::factory()->for($this->playlist)->for($dvr)->create([
+        'user_id' => $this->user->id, 'enabled' => true, 'is_vod' => true,
+    ]);
+    Channel::factory()->for($this->playlist)->for($other)->create([
+        'user_id' => $this->user->id, 'enabled' => true, 'is_vod' => true,
+    ]);
+
+    $categories = collect(XtreamCategoryService::groupCategories($this->playlist, isVod: true))
+        ->keyBy('category_name');
+
+    expect($categories['DVR Recordings']['dvr'] ?? null)->toBeTrue()
+        ->and($categories['Netflix'])->not->toHaveKey('dvr');
+});
+
+it('marks the DVR Recordings series category so clients can keep its tab', function () {
+    $dvr = Category::factory()->for($this->user)->for($this->playlist)->create(['name' => 'DVR Recordings']);
+    $other = Category::factory()->for($this->user)->for($this->playlist)->create(['name' => 'Netflix']);
+    Series::factory()->for($this->user)->for($this->playlist)->create(['category_id' => $dvr->id, 'enabled' => true]);
+    Series::factory()->for($this->user)->for($this->playlist)->create(['category_id' => $other->id, 'enabled' => true]);
+
+    $categories = collect(XtreamCategoryService::seriesCategories($this->playlist))
+        ->keyBy('category_name');
+
+    expect($categories['DVR Recordings']['dvr'] ?? null)->toBeTrue()
+        ->and($categories['Netflix'])->not->toHaveKey('dvr');
+});
+
 // ──────────────────────────────────────────────────────────────────────────────
 // PlaylistAlias custom live group sort
 // ──────────────────────────────────────────────────────────────────────────────

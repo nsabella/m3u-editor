@@ -89,7 +89,7 @@ class XtreamCategoryService
      *                                                           An alias's own filter decides which channels count, through
      *                                                           PlaylistAlias::applyContentFilter(); $aliasGroupFilter only applies to other targets.
      * @param  array<int, string>  $aliasGroupFilter  provider group names the listing is limited to
-     * @return array<int, array{category_id: string, category_name: string, parent_id: int}>
+     * @return array<int, array{category_id: string, category_name: string, parent_id: int, dvr?: bool}>
      */
     public static function groupCategories($playlist, bool $isVod, array $aliasGroupFilter = []): array
     {
@@ -141,12 +141,19 @@ class XtreamCategoryService
                 continue;
             }
 
+            $name = $group->parent?->name ?? $group->name;
             $categories[$id] = [
                 'category_id' => $id,
-                'category_name' => $group->parent?->name ?? $group->name,
+                'category_name' => $name,
                 'parent_id' => 0,
                 '_sort' => $sort,
             ];
+            // FORK: mark the DVR library category so clients can keep it
+            // visible when they hide provider groups in favour of dynamic
+            // groups (m3u-tv's DVR Recordings tab).
+            if ($name === DvrVodIntegrationService::DVR_CATEGORY_NAME) {
+                $categories[$id]['dvr'] = true;
+            }
         }
 
         return self::sortAndStripSortKey(array_values($categories));
@@ -157,7 +164,7 @@ class XtreamCategoryService
      * category stands in for its children, which never appear alone.
      *
      * @param  Playlist|MergedPlaylist|PlaylistAlias  $playlist
-     * @return array<int, array{category_id: string, category_name: string, parent_id: int}>
+     * @return array<int, array{category_id: string, category_name: string, parent_id: int, dvr?: bool}>
      */
     public static function seriesCategories($playlist): array
     {
@@ -167,12 +174,21 @@ class XtreamCategoryService
             ->get()
             ->pluck('category')
             ->filter()
-            ->map(fn (Category $category): array => [
-                'category_id' => (string) ($category->parent_id ?? $category->id),
-                'category_name' => $category->parent?->name ?? $category->name,
-                'parent_id' => 0,
-                '_sort' => $category->parent?->sort_order ?? $category->sort_order ?? 999999,
-            ])
+            ->map(function (Category $category): array {
+                $name = $category->parent?->name ?? $category->name;
+                $entry = [
+                    'category_id' => (string) ($category->parent_id ?? $category->id),
+                    'category_name' => $name,
+                    'parent_id' => 0,
+                    '_sort' => $category->parent?->sort_order ?? $category->sort_order ?? 999999,
+                ];
+                // FORK: see groupCategories().
+                if ($name === DvrVodIntegrationService::DVR_CATEGORY_NAME) {
+                    $entry['dvr'] = true;
+                }
+
+                return $entry;
+            })
             ->unique('category_id')
             ->values()
             ->all();
