@@ -424,6 +424,10 @@ class Series extends Model
 
                 // Store raw metadata, keeping TMDB-only enrichment (cast_list/clearlogo/
                 // related_tmdb) the provider payload never carries.
+                // FORK: the provider's own TMDB id is kept as an untrusted candidate
+                // (provider_tmdb_id) - FetchTmdbIds validates it against TMDB before
+                // adopting it, which recovers titles the search matcher can't find.
+                $providerTmdbId = (int) ($info['tmdb_id'] ?? 0);
                 $metadata = TmdbEnrichment::preserveOnProviderRefresh(
                     $this->metadata,
                     $info,
@@ -431,6 +435,14 @@ class Series extends Model
                 );
                 if ($preserveLocalMetadata) {
                     $metadata = LocalMetadata::keepLocal($this->metadata, $metadata, ['last_modified']);
+                }
+                // FORK: persist the provider id candidate (set/cleared per refresh).
+                if (is_array($metadata)) {
+                    if ($providerTmdbId > 0) {
+                        $metadata['provider_tmdb_id'] = $providerTmdbId;
+                    } else {
+                        unset($metadata['provider_tmdb_id']);
+                    }
                 }
 
                 $update = [

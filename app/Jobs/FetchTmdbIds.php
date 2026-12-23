@@ -15,6 +15,8 @@ use App\Services\SyncPipelineService;
 use App\Services\TmdbService;
 use App\Settings\GeneralSettings;
 use App\Support\DvrLibraryFallback;
+// FORK: orphaned-enrichment strip + provider-id candidate adoption.
+use App\Support\TmdbEnrichment;
 use Filament\Notifications\Notification;
 use Illuminate\Bus\Batch;
 use Illuminate\Bus\Batchable;
@@ -710,6 +712,33 @@ class FetchTmdbIds implements ShouldQueue
             }
         }
 
+        // FORK: a provider-supplied id is only a candidate - providers also send
+        // ids for the wrong title, so it is validated against TMDB (title or
+        // overview) before adoption. It recovers titles the search matcher can't
+        // find (compilations, localized names) and, with the id, provider-group
+        // membership.
+        $providerCandidateId = (int) ($info['provider_tmdb_id'] ?? 0);
+        if ($result === null && $tmdbId === null && $providerCandidateId > 0) {
+            $providerTmdbId = $providerCandidateId;
+            $providerDetails = $tmdb->getValidatedMovieDetails($providerTmdbId, $title, (string) ($info['plot'] ?? ''));
+
+            if ($providerDetails) {
+                $result = [
+                    'tmdb_id' => $providerTmdbId,
+                    'imdb_id' => $providerDetails['imdb_id'] ?? null,
+                    'title' => $providerDetails['title'] ?? null,
+                    'release_date' => $providerDetails['release_date'] ?? null,
+                    'confidence' => 90,
+                ];
+
+                Log::info('FetchTmdbIds: Adopted validated provider TMDB id', [
+                    'channel_id' => $channel->id,
+                    'title' => $title,
+                    'tmdb_id' => $providerTmdbId,
+                ]);
+            }
+        }
+
         if ($result && isset($result['tmdb_id'])) {
             // Update channel with found IDs - use dedicated columns
             $updateData = [
@@ -751,14 +780,17 @@ class FetchTmdbIds implements ShouldQueue
                     }
                 }
 
-                // Populate plot/description if not already set (or only a DVR stand-in)
-                if (! empty($details['overview']) && DvrLibraryFallback::replaceable($info, 'plot')) {
+                // Populate plot/description if not already set (or only a DVR stand-in).
+                // FORK: an overwrite run is how a wrongly-matched row is corrected, so
+                // the previous (wrong) plot must not survive it.
+                if (! empty($details['overview']) && (DvrLibraryFallback::replaceable($info, 'plot') || $this->overwriteExisting)) {
                     $info['plot'] = $details['overview'];
                     $info = DvrLibraryFallback::release($info, ['plot']);
                 }
 
                 // Populate genre if not already set (treat 'Uncategorized' and a DVR stand-in as empty)
-                if (! empty($details['genres']) && (DvrLibraryFallback::replaceable($info, 'genre') || ($info['genre'] ?? '') === 'Uncategorized')) {
+                // FORK: an overwrite run must also replace a wrongly-matched genre.
+                if (! empty($details['genres']) && (DvrLibraryFallback::replaceable($info, 'genre') || ($info['genre'] ?? '') === 'Uncategorized' || $this->overwriteExisting)) {
                     $info['genre'] = $details['genres'];
                     $info = DvrLibraryFallback::release($info, ['genre']);
 
@@ -789,13 +821,13 @@ class FetchTmdbIds implements ShouldQueue
                     }
                 }
 
-                // Populate release date if not already set
-                if (! empty($details['release_date']) && empty($info['release_date'])) {
+                // Populate release date if not already set (FORK: overwrite runs correct it)
+                if (! empty($details['release_date']) && (empty($info['release_date']) || $this->overwriteExisting)) {
                     $info['release_date'] = $details['release_date'];
                 }
 
-                // Populate year from release date if not already set
-                if (! empty($details['release_date']) && empty($channel->year)) {
+                // Populate year from release date if not already set (FORK: overwrite runs correct it)
+                if (! empty($details['release_date']) && (empty($channel->year) || $this->overwriteExisting)) {
                     $updateData['year'] = substr($details['release_date'], 0, 4);
                 }
 
@@ -903,9 +935,27 @@ class FetchTmdbIds implements ShouldQueue
 
             $this->foundCount++;
         } else {
+            // FORK: a TMDB-checked row with no id left is orphaned enrichment -
+            // its id was cleared or corrected elsewhere, so the persisted cast,
+            // artwork and recommendations belong to a match that no longer
+            // exists. Strip them (and the TMDB-owned imdb id) rather than keep
+            // serving them; provider data returns on the next metadata refresh.
+            $update = [];
+            if (TmdbEnrichment::isTmdbChecked($info)) {
+                $info = TmdbEnrichment::stripTmdbOwned($info);
+                if (empty($info['media_server_id'])) {
+                    $update['imdb_id'] = null;
+                }
+
+                Log::info('FetchTmdbIds: Stripped orphaned TMDB enrichment (no id left)', [
+                    'channel_id' => $channel->id,
+                    'title' => $title,
+                ]);
+            }
+
             // Mark as attempted so we don't keep re-processing on every sync cycle
             $info['tmdb_search_failed'] = true;
-            $channel->update(['info' => $info, 'last_metadata_fetch' => now()]);
+            $channel->update([...$update, 'info' => $info, 'last_metadata_fetch' => now()]);
 
             Log::debug('FetchTmdbIds: No TMDB match found for VOD channel', [
                 'channel_id' => $channel->id,
@@ -1157,6 +1207,30 @@ class FetchTmdbIds implements ShouldQueue
             $result = $tmdb->searchTvSeries($name, $year);
         }
 
+        // FORK: validate a provider-supplied id as a fallback, mirroring the VOD path.
+        $providerCandidateId = (int) ($seriesMetadataArr['provider_tmdb_id'] ?? 0);
+        if ($result === null && $existingTmdbId === null && $providerCandidateId > 0) {
+            $providerTmdbId = $providerCandidateId;
+            $providerDetails = $tmdb->getValidatedTvSeriesDetails($providerTmdbId, $name, (string) ($series->plot ?? ''));
+
+            if ($providerDetails) {
+                $result = [
+                    'tmdb_id' => $providerTmdbId,
+                    'tvdb_id' => $providerDetails['tvdb_id'] ?? null,
+                    'imdb_id' => $providerDetails['imdb_id'] ?? null,
+                    'name' => $providerDetails['name'] ?? null,
+                    'first_air_date' => $providerDetails['first_air_date'] ?? null,
+                    'confidence' => 90,
+                ];
+
+                Log::info('FetchTmdbIds: Adopted validated provider TMDB id', [
+                    'series_id' => $series->id,
+                    'name' => $name,
+                    'tmdb_id' => $providerTmdbId,
+                ]);
+            }
+        }
+
         if ($result && isset($result['tmdb_id'])) {
             // Update series with found IDs - use dedicated columns
             $updateData = [
@@ -1203,14 +1277,16 @@ class FetchTmdbIds implements ShouldQueue
                     $updateData['metadata'] = $metadata;
                 }
 
-                // Populate plot/description if not already set
-                if (! empty($details['overview']) && empty($series->plot)) {
+                // Populate plot/description if not already set (FORK: overwrite runs correct it)
+                if (! empty($details['overview']) && (empty($series->plot) || $this->overwriteExisting)) {
                     $updateData['plot'] = $details['overview'];
                 }
 
-                // Populate genre if not already set (treat 'Uncategorized' as empty)
+                // Populate genre if not already set (treat 'Uncategorized' as empty).
+                // FORK: an overwrite run is how a wrongly-matched series is corrected,
+                // so the previous (wrong) genre must not survive it.
                 if (! empty($details['genres'])) {
-                    if (empty($series->genre) || ($series->genre ?? '') === 'Uncategorized') {
+                    if (empty($series->genre) || ($series->genre ?? '') === 'Uncategorized' || $this->overwriteExisting) {
                         $updateData['genre'] = $details['genres'];
                     }
                 }
@@ -1241,8 +1317,8 @@ class FetchTmdbIds implements ShouldQueue
                     }
                 }
 
-                // Populate release date if not already set
-                if (! empty($details['first_air_date']) && empty($series->release_date)) {
+                // Populate release date if not already set (FORK: overwrite runs correct it)
+                if (! empty($details['first_air_date']) && (empty($series->release_date) || $this->overwriteExisting)) {
                     $updateData['release_date'] = $details['first_air_date'];
                 }
 
@@ -1331,6 +1407,18 @@ class FetchTmdbIds implements ShouldQueue
         } else {
             // Mark as attempted so we don't keep re-processing on every sync cycle
             $metadata = is_array($series->metadata) ? $series->metadata : [];
+
+            // FORK: a TMDB-checked series with no id left is orphaned enrichment -
+            // strip it so another title's cast/artwork/recommendations are never served.
+            if (TmdbEnrichment::isTmdbChecked($metadata)) {
+                $metadata = TmdbEnrichment::stripTmdbOwned($metadata);
+
+                Log::info('FetchTmdbIds: Stripped orphaned TMDB enrichment (no id left)', [
+                    'series_id' => $series->id,
+                    'name' => $name,
+                ]);
+            }
+
             $metadata['tmdb_search_failed'] = true;
             $series->update(['metadata' => $metadata, 'last_metadata_fetch' => now()]);
 
@@ -1576,6 +1664,11 @@ class FetchTmdbIds implements ShouldQueue
     protected function cleanTitleForSearch(?string $title, bool $isSeries = false): string
     {
         $title = $title ?? '';
+
+        // FORK: collapse internal whitespace first - providers double the space in
+        // some prefixes ("EN  - Foo"), which made the literal "EN - " pattern miss
+        // and left the prefix in the TMDB query.
+        $title = preg_replace('/\s+/', ' ', $title) ?? $title;
 
         $enabled = $isSeries
             ? ($this->settings->stream_file_sync_name_filter_enabled ?? false)

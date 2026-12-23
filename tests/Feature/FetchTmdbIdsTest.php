@@ -2359,6 +2359,15 @@ describe('cleanTitleForSearch', function () {
         expect($this->job->callCleanTitle('EN - The Matrix'))->toBe('The Matrix');
     });
 
+    it('strips a prefix pattern when the provider doubles the whitespace', function () {
+        $settings = app(GeneralSettings::class);
+        $settings->vod_stream_file_sync_name_filter_enabled = true;
+        $settings->vod_stream_file_sync_name_filter_patterns = ['EN - '];
+        $this->job->initSettings($settings);
+
+        expect($this->job->callCleanTitle('EN  - My Octopus Teacher  (2020)'))->toBe('My Octopus Teacher (2020)');
+    });
+
     it('strips multiple VOD patterns in sequence', function () {
         $settings = app(GeneralSettings::class);
         $settings->vod_stream_file_sync_name_filter_enabled = true;
@@ -3075,6 +3084,253 @@ it('checks the series genre again when a provider refresh sets it back to a libr
 
     expect($series->fresh()->genre)->toBe('Action')
         ->and($series->fresh()->metadata['tmdb_genre_checked'])->toBe('Action');
+});
+
+it('strips orphaned TMDB enrichment when a VOD re-search finds no match', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response(['results' => []], 200),
+    ]);
+
+    $channel = Channel::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'is_vod' => true,
+        'title' => 'Unmatchable Compilation',
+        'year' => 2020,
+        'tmdb_id' => null,
+        'imdb_id' => 'tt1263750',
+        'info' => [
+            'plot' => 'Provider plot.',
+            'cover_big' => 'https://provider.example/poster.jpg',
+            'cast' => 'Elena Anaya, Natasha Yarovenko',
+            'cast_list' => [['name' => 'Elena Anaya']],
+            'clearlogo' => 'https://image.tmdb.org/t/p/w500/logo.png',
+            'backdrop_path' => ['https://image.tmdb.org/t/p/original/backdrop.jpg'],
+            'related_tmdb' => [['tmdb_id' => 1, 'title' => 'Other']],
+        ],
+    ]);
+
+    (new TestableFetchTmdbIds(
+        vodChannelIds: [$channel->id],
+        seriesIds: null,
+        overwriteExisting: false,
+        user: $this->user,
+    ))->handle(app(TmdbService::class));
+
+    $channel->refresh();
+
+    expect($channel->info)
+        ->toHaveKey('plot', 'Provider plot.')
+        ->toHaveKey('cover_big', 'https://provider.example/poster.jpg')
+        ->toHaveKey('tmdb_search_failed', true)
+        ->not->toHaveKey('cast')
+        ->not->toHaveKey('cast_list')
+        ->not->toHaveKey('clearlogo')
+        ->not->toHaveKey('backdrop_path')
+        ->not->toHaveKey('related_tmdb')
+        ->and($channel->imdb_id)->toBeNull();
+});
+
+it('strips orphaned TMDB metadata when a series re-search finds no match', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/tv*' => Http::response(['results' => []], 200),
+    ]);
+
+    $series = Series::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'name' => 'Unmatchable Cartoon Show',
+        'tmdb_id' => null,
+        'metadata' => [
+            'plot' => 'Provider plot.',
+            'cast_list' => [['name' => 'Wrong Actor']],
+            'clearlogo' => 'https://image.tmdb.org/t/p/w500/logo.png',
+            'backdrop_path' => ['https://image.tmdb.org/t/p/original/backdrop.jpg'],
+            'related_tmdb' => [['tmdb_id' => 1, 'title' => 'Other']],
+        ],
+    ]);
+
+    (new TestableFetchTmdbIds(
+        vodChannelIds: null,
+        seriesIds: [$series->id],
+        overwriteExisting: false,
+        user: $this->user,
+    ))->handle(app(TmdbService::class));
+
+    $metadata = $series->refresh()->metadata;
+
+    expect($metadata)
+        ->toHaveKey('plot', 'Provider plot.')
+        ->toHaveKey('tmdb_search_failed', true)
+        ->not->toHaveKey('cast_list')
+        ->not->toHaveKey('clearlogo')
+        ->not->toHaveKey('backdrop_path')
+        ->not->toHaveKey('related_tmdb');
+});
+
+it('replaces plot, genre and release date from TMDB when overwriting a corrected match', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response([
+            'results' => [
+                [
+                    'id' => 603,
+                    'title' => 'The Matrix',
+                    'release_date' => '1999-03-30',
+                    'popularity' => 85.5,
+                ],
+            ],
+        ], 200),
+        'https://api.themoviedb.org/3/movie/603/external_ids*' => Http::response(['imdb_id' => 'tt0133093'], 200),
+        'https://api.themoviedb.org/3/movie/603*' => Http::response([
+            'id' => 603,
+            'title' => 'The Matrix',
+            'overview' => 'TMDB plot.',
+            'genres' => [
+                ['id' => 28, 'name' => 'Action'],
+                ['id' => 878, 'name' => 'Science Fiction'],
+            ],
+            'release_date' => '1999-03-30',
+        ], 200),
+    ]);
+
+    $channel = Channel::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'is_vod' => true,
+        'title' => 'The Matrix',
+        'year' => 2010,
+        'tmdb_id' => 999,
+        'info' => [
+            'plot' => 'Wrong plot.',
+            'genre' => 'Drama, Romance',
+            'release_date' => '2010-05-07',
+            'related_tmdb' => [],
+        ],
+    ]);
+
+    (new TestableFetchTmdbIds(
+        vodChannelIds: [$channel->id],
+        seriesIds: null,
+        overwriteExisting: true,
+        user: $this->user,
+    ))->handle(app(TmdbService::class));
+
+    $channel->refresh();
+
+    expect($channel->info['plot'])->toBe('TMDB plot.')
+        ->and($channel->info['genre'])->toBe('Action, Science Fiction')
+        ->and($channel->info['release_date'])->toBe('1999-03-30')
+        ->and((int) $channel->year)->toBe(1999)
+        ->and((int) $channel->tmdb_id)->toBe(603);
+});
+
+it('adopts a validated provider TMDB id when the search finds no match', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response(['results' => []], 200),
+        'https://api.themoviedb.org/3/movie/48650*' => Http::response([
+            'id' => 48650,
+            'title' => 'Room in Rome',
+            'original_title' => 'Habitación en Roma',
+            'overview' => 'A hotel room in the center of Rome serves as the setting for two young women.',
+            'release_date' => '2010-05-07',
+        ], 200),
+    ]);
+
+    $channel = Channel::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'is_vod' => true,
+        'title' => 'Room in Rome',
+        'year' => 2010,
+        'tmdb_id' => null,
+        'info' => [
+            'provider_tmdb_id' => 48650,
+            'plot' => 'A hotel room in the center of Rome serves as the setting for two young women.',
+        ],
+    ]);
+
+    (new TestableFetchTmdbIds(
+        vodChannelIds: [$channel->id],
+        seriesIds: null,
+        overwriteExisting: false,
+        user: $this->user,
+    ))->handle(app(TmdbService::class));
+
+    $channel->refresh();
+
+    expect((int) $channel->tmdb_id)->toBe(48650)
+        ->and($channel->info['tmdb_id'])->toBe(48650);
+});
+
+it('rejects a provider TMDB id that belongs to a different title', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response(['results' => []], 200),
+        'https://api.themoviedb.org/3/movie/703257*' => Http::response([
+            'id' => 703257,
+            'title' => 'En la Carne',
+            'original_title' => 'En la Carne',
+            'overview' => 'Two people meet in a hotel during the pandemic.',
+            'release_date' => '2020-03-13',
+        ], 200),
+    ]);
+
+    $channel = Channel::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'is_vod' => true,
+        'title' => 'My Octopus Teacher',
+        'year' => 2020,
+        'tmdb_id' => null,
+        'info' => [
+            'provider_tmdb_id' => 703257,
+            'plot' => 'A filmmaker forges an unusual friendship with an octopus.',
+        ],
+    ]);
+
+    (new TestableFetchTmdbIds(
+        vodChannelIds: [$channel->id],
+        seriesIds: null,
+        overwriteExisting: false,
+        user: $this->user,
+    ))->handle(app(TmdbService::class));
+
+    $channel->refresh();
+
+    expect($channel->tmdb_id)->toBeNull()
+        ->and($channel->info['tmdb_search_failed'])->toBeTrue();
+});
+
+it('adopts a validated provider TMDB id for a series when the search finds no match', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/tv*' => Http::response(['results' => []], 200),
+        'https://api.themoviedb.org/3/tv/1399*' => Http::response([
+            'id' => 1399,
+            'name' => 'Game of Thrones',
+            'original_name' => 'Game of Thrones',
+            'overview' => 'Seven noble families fight for control of the mythical land of Westeros.',
+            'first_air_date' => '2011-04-17',
+        ], 200),
+    ]);
+
+    $series = Series::factory()->create([
+        'playlist_id' => $this->playlist->id,
+        'user_id' => $this->user->id,
+        'name' => 'Game of Thrones',
+        'tmdb_id' => null,
+        'plot' => 'Seven noble families fight for control of the mythical land of Westeros.',
+        'metadata' => [
+            'provider_tmdb_id' => 1399,
+        ],
+    ]);
+
+    (new TestableFetchTmdbIds(
+        vodChannelIds: null,
+        seriesIds: [$series->id],
+        overwriteExisting: false,
+        user: $this->user,
+    ))->handle(app(TmdbService::class));
+
+    expect((int) $series->refresh()->tmdb_id)->toBe(1399);
 });
 
 class TestableFetchTmdbIds extends FetchTmdbIds

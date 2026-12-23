@@ -57,6 +57,21 @@ class TmdbEnrichment
      */
     public const PREFERRED_VOD_INFO_KEYS = ['backdrop_path', 'cast', 'director', 'youtube_trailer', 'rating', 'vote_count'];
 
+    /**
+     * FORK: Keys whose persisted value on a TMDB-checked row is TMDB's own: the
+     * provider-absent enrichment plus everything enrichment overwrites, and
+     * the ids. On a row with no TMDB id left these are orphaned - the id was
+     * cleared or corrected elsewhere - and must not keep being served.
+     */
+    public const TMDB_OWNED_KEYS = [
+        ...self::PROVIDER_ABSENT_KEYS,
+        ...self::PREFERRED_VOD_INFO_KEYS,
+        'tmdb_id',
+        'imdb_id',
+        'tmdb_media_type',
+        'tmdb_genre_checked',
+    ];
+
     /** Series `metadata` keys kept over the provider's value when TMDB is preferred. */
     public const PREFERRED_SERIES_METADATA_KEYS = ['vote_count'];
 
@@ -102,6 +117,24 @@ class TmdbEnrichment
     public static function isTmdbChecked(mixed $existing): bool
     {
         return array_key_exists('related_tmdb', self::toArray($existing));
+    }
+
+    /**
+     * FORK: Remove every TMDB-owned key (see TMDB_OWNED_KEYS) from a persisted
+     * info/metadata array. Used when a row's TMDB id is gone: its enrichment is
+     * orphaned and would otherwise keep serving another title's cast, artwork
+     * and recommendations. Provider data returns on the next metadata refresh.
+     *
+     * @param  array<string, mixed>  $existing
+     * @return array<string, mixed>
+     */
+    public static function stripTmdbOwned(array $existing): array
+    {
+        foreach (self::TMDB_OWNED_KEYS as $key) {
+            unset($existing[$key]);
+        }
+
+        return $existing;
     }
 
     /**

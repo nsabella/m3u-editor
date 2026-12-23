@@ -1050,6 +1050,10 @@ class Channel extends Model
                 // Keep TMDB-only enrichment (cast_list/clearlogo/related_tmdb) the
                 // provider payload never carries, or this refresh would wipe it. With
                 // $preferTmdb, TMDB-owned fields on an enriched row also win over the provider.
+                // FORK: the provider's own TMDB id is kept as an untrusted candidate
+                // (provider_tmdb_id) - FetchTmdbIds validates it against TMDB before
+                // adopting it, which recovers titles the search matcher can't find.
+                $providerTmdbId = (int) ($movieData['info']['tmdb_id'] ?? 0);
                 $info = TmdbEnrichment::preserveOnProviderRefresh(
                     $this->info,
                     $movieData['info'] ?? null,
@@ -1072,6 +1076,15 @@ class Channel extends Model
                     $info = LocalMetadata::keepLocal($this->info, $info);
                     if (is_array($movieDataUpdate) && filled($this->movie_data['added'] ?? null)) {
                         $movieDataUpdate['added'] = $this->movie_data['added'];
+                    }
+                }
+
+                // FORK: persist the provider id candidate (set/cleared per refresh).
+                if (is_array($info)) {
+                    if ($providerTmdbId > 0) {
+                        $info['provider_tmdb_id'] = $providerTmdbId;
+                    } else {
+                        unset($info['provider_tmdb_id']);
                     }
                 }
 

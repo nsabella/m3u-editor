@@ -1439,3 +1439,41 @@ it('strips a two-word ALL-CAPS actor suffix', function () {
             && ($request->data()['query'] ?? null) === 'Exodus';
     });
 });
+
+it('rejects a first-result fallback that is not the searched title', function () {
+    Http::fake([
+        'https://api.themoviedb.org/3/search/movie*' => Http::response([
+            'results' => [
+                ['id' => 48650, 'title' => 'Room in Rome', 'original_title' => 'Habitación en Roma', 'release_date' => '2010-05-07', 'popularity' => 12.0],
+                ['id' => 703257, 'title' => 'En la Carne', 'original_title' => 'En la Carne', 'release_date' => '2020-03-13', 'popularity' => 8.0],
+            ],
+        ], 200),
+        'https://api.themoviedb.org/3/movie/*/alternative_titles*' => Http::response(['titles' => []], 200),
+        'https://api.themoviedb.org/3/movie/*/external_ids*' => Http::response([], 200),
+    ]);
+
+    $service = new TmdbService($this->settings);
+
+    // Reduced to "EN" by the " - " fallback, the first 2010 result used to be accepted.
+    expect($service->searchMovie('EN - Mickey Mouse Movie Marathon Vol. 2 (1929-1930)', 2010))->toBeNull();
+});
+
+it('accepts an exact first-result fallback for a localized title', function () {
+    Http::fake(function ($request) {
+        if (($request->data()['query'] ?? null) === 'Airplane') {
+            return Http::response([
+                'results' => [
+                    ['id' => 813, 'title' => 'Airplane!', 'release_date' => '1980-07-02', 'popularity' => 40.0],
+                ],
+            ], 200);
+        }
+
+        return Http::response(['results' => []], 200);
+    });
+
+    $service = new TmdbService($this->settings);
+    $result = $service->searchMovie('Airplane - Special Edition');
+
+    expect($result)->not->toBeNull()
+        ->and($result['tmdb_id'])->toBe(813);
+});

@@ -68,6 +68,27 @@ class TmdbService
      */
     protected const MIN_YEAR_ONLY_MATCH_SIMILARITY = 35.0;
 
+    /**
+     * FORK: Minimum title similarity (0-100) for a non-exact first-result
+     * fallback match in searchMovieSimple(). That fallback exists for localized
+     * titles, but without a floor it accepted any result sharing the provider's
+     * year - a title reduced to a language prefix ("EN") matched the first movie
+     * of that year (e.g. "Room in Rome" for a Mickey Mouse compilation).
+     */
+    protected const MIN_SIMPLE_SEARCH_SIMILARITY = 40.0;
+
+    /**
+     * FORK: Minimum title similarity (0-100) for a provider-supplied TMDB id to
+     * be adopted as a title's id. Provider ids are a candidate, not a fact.
+     */
+    protected const MIN_PROVIDER_ID_TITLE_SIMILARITY = 40.0;
+
+    /**
+     * FORK: Overview similarity (0-100) that also validates a provider-supplied
+     * id, for titles whose provider name is localized differently than TMDB's.
+     */
+    protected const MIN_PROVIDER_ID_OVERVIEW_SIMILARITY = 30.0;
+
     protected ?string $apiKey;
 
     protected string $language;
@@ -455,6 +476,18 @@ class TmdbService
                 }
             }
 
+            // FORK: the first result of a vague query is only a match when it is
+            // actually the title we searched for (see MIN_SIMPLE_SEARCH_SIMILARITY).
+            if (! $this->isPlausibleSimpleMatch($title, $match)) {
+                Log::debug('TMDB simple search rejected implausible match', [
+                    'query' => $title,
+                    'match' => $match['title'] ?? 'N/A',
+                    'tmdb_id' => $match['id'] ?? null,
+                ]);
+
+                return null;
+            }
+
             Log::debug('TMDB simple search found match', [
                 'query' => $title,
                 'match' => $match['title'] ?? 'N/A',
@@ -480,6 +513,49 @@ class TmdbService
 
             return null;
         }
+    }
+
+    /**
+     * FORK: Whether a searchMovieSimple() result plausibly is the searched title.
+     *
+     * Accepts an exact normalized title/original-title match, or a reasonably
+     * similar multi-word title. A single-word fragment (typically a language
+     * prefix such as "EN" left after splitting on " - ") must match exactly -
+     * otherwise the first result sharing the year is returned, which is how
+     * unrelated titles got enriched with another movie's cast/artwork.
+     *
+     * @param  array<string, mixed>  $result
+     */
+    protected function isPlausibleSimpleMatch(string $query, array $result): bool
+    {
+        $normalizedQuery = $this->normalizeForComparison($query);
+        if ($normalizedQuery === '') {
+            return false;
+        }
+
+        $candidates = array_filter([
+            $this->normalizeForComparison((string) ($result['title'] ?? '')),
+            $this->normalizeForComparison((string) ($result['original_title'] ?? '')),
+        ]);
+
+        foreach ($candidates as $candidate) {
+            if ($normalizedQuery === $candidate) {
+                return true;
+            }
+        }
+
+        // Too little signal to accept a non-exact result.
+        if (mb_strlen($normalizedQuery) < 3 || ! str_contains($normalizedQuery, ' ')) {
+            return false;
+        }
+
+        foreach ($candidates as $candidate) {
+            if ($this->calculateSimilarity($normalizedQuery, $candidate) >= self::MIN_SIMPLE_SEARCH_SIMILARITY) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1184,6 +1260,79 @@ class TmdbService
         }
 
         return $tvDetails;
+    }
+
+    /**
+     * FORK: Validate a provider-supplied TMDB movie id against TMDB itself
+     * before it is adopted as a channel's id. IPTV payloads also carry ids for
+     * the wrong title, so an id is only accepted when the looked-up title (or
+     * overview, for localized names) plausibly matches what the provider says
+     * this is.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function getValidatedMovieDetails(int $tmdbId, string $title, ?string $plot = null): ?array
+    {
+        $details = $this->getMovieDetailsWithTvFallback($tmdbId);
+        if (! $details) {
+            return null;
+        }
+
+        return $this->isPlausibleProviderId($details, $title, $plot, ['title', 'original_title'])
+            ? $details
+            : null;
+    }
+
+    /**
+     * FORK: TV counterpart of getValidatedMovieDetails().
+     *
+     * @return array<string, mixed>|null
+     */
+    public function getValidatedTvSeriesDetails(int $tmdbId, string $name, ?string $plot = null): ?array
+    {
+        $details = $this->getTvSeriesDetails($tmdbId);
+        if (! $details) {
+            return null;
+        }
+
+        return $this->isPlausibleProviderId($details, $name, $plot, ['name', 'original_name'])
+            ? $details
+            : null;
+    }
+
+    /**
+     * FORK: shared plausibility check for getValidatedMovieDetails() and
+     * getValidatedTvSeriesDetails().
+     *
+     * @param  array<string, mixed>  $details
+     * @param  list<string>  $titleKeys
+     */
+    private function isPlausibleProviderId(array $details, string $title, ?string $plot, array $titleKeys): bool
+    {
+        $normalizedQuery = $this->normalizeForComparison($title);
+        $normalizedSimplified = $this->normalizeForComparison($this->normalizeTitle($title));
+
+        foreach ($titleKeys as $key) {
+            $candidate = $this->normalizeForComparison((string) ($details[$key] ?? ''));
+            if ($candidate === '') {
+                continue;
+            }
+
+            $similarity = max(
+                $this->calculateSimilarity($normalizedQuery, $candidate),
+                $this->calculateSimilarity($normalizedSimplified, $candidate),
+            );
+
+            if ($similarity >= self::MIN_PROVIDER_ID_TITLE_SIMILARITY) {
+                return true;
+            }
+        }
+
+        $overview = $this->normalizeForComparison((string) ($details['overview'] ?? ''));
+        $normalizedPlot = $this->normalizeForComparison((string) $plot);
+
+        return $overview !== '' && $normalizedPlot !== ''
+            && $this->calculateSimilarity($normalizedPlot, $overview) >= self::MIN_PROVIDER_ID_OVERVIEW_SIMILARITY;
     }
 
     /**
