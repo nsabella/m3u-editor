@@ -119,6 +119,11 @@ it('prepends enabled dynamic VOD categories to get_vod_categories', function () 
     expect($dynNamePos)->not->toBeFalse()
         ->and($regNamePos)->not->toBeFalse()
         ->and($dynNamePos)->toBeLessThan($regNamePos);
+
+    // FORK: dynamic categories carry their rule source, so clients can find
+    // the Popular group by role rather than by its user-chosen name.
+    $dynCategory = collect($categories)->firstWhere('category_name', 'Trending Now');
+    expect($dynCategory['dynamic_source'] ?? null)->toBe('trending');
 });
 
 // ──────────────────────────────────────────────────────────────────────────────

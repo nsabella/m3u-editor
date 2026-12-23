@@ -304,7 +304,7 @@ class XtreamCategoryService
      * DynamicGroup::idFromXtreamCategoryId() decodes it again on the stream
      * endpoints.
      *
-     * @return array<int, array{category_id: string, category_name: string, parent_id: int}>
+     * @return array<int, array{category_id: string, category_name: string, parent_id: int, dynamic_source: string}>
      */
     public static function dynamicCategories(Playlist $sourcePlaylist, bool $isVod): array
     {
@@ -323,6 +323,12 @@ class XtreamCategoryService
                 'category_id' => (string) $dg->xtreamCategoryId(),
                 'category_name' => $dg->name,
                 'parent_id' => 0,
+                // FORK: the rule's TMDB source (popular, provider, tmdb_keyword,
+                // …) so clients can pick a category by role instead of by the
+                // user-chosen name — m3u-tv uses the `popular` group's rank as
+                // the "All" tab's popularity order. Unknown keys are ignored
+                // by standard Xtream clients.
+                'dynamic_source' => $dg->source,
             ])
             ->all();
     }
