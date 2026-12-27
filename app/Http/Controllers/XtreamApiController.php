@@ -47,6 +47,7 @@ use App\Services\AedExtractorService;
 use App\Services\AIOStreamsAuthorizationService;
 use App\Services\ChannelNumberSequence;
 use App\Services\ContentRequestService;
+use App\Services\DuplicateTitleService;
 use App\Services\DvrAccessScope;
 use App\Services\DvrRecorderService;
 use App\Services\EmbyPublicationCatalogService;
@@ -198,13 +199,17 @@ class XtreamApiController extends Controller
      * Each object contains: `num`, `name`, `title`, `year`, `stream_type` (always "movie"), `stream_id`, `stream_icon`,
      * `rating`, `rating_5based`, `added`, `category_id`, `category_ids`, `tmdb`, `tmdb_id`, `container_extension`, `custom_sid`, `direct_source`.
      * `direct_source` is always an empty string (kept for Xtream compatibility), same as for live streams and series episodes.
+     * Fork-only extra keys: `genre` (comma-separated TMDB genre names), `clean_title` (the title with the configured
+     * provider prefixes stripped; omitted for DVR recordings) and `duplicate_key` (one `tmdb:<id>` per title, shared by
+     * every copy of the same movie; omitted for DVR recordings and rows without a TMDB id).
      *
      * ### get_series
      * Returns a JSON array of series objects. Only enabled series are included.
      * Supports optional category filtering via `category_id` parameter.
      * Each object contains: `num`, `name`, `series_id`, `cover`, `plot`, `cast`, `director`, `genre`, `releaseDate`,
      * `last_modified`, `rating`, `rating_5based`, `backdrop_path`, `tmdb`, `tmdb_id`, `youtube_trailer`, `episode_run_time`,
-     * `category_id`, `category_ids`.
+     * `category_id`, `category_ids`. Fork-only extra keys: `clean_title` and `duplicate_key` (see get_vod_streams),
+     * both omitted for DVR-created series.
      *
      * ### get_live_categories
      * Returns a JSON array of live stream categories/groups. Only groups with enabled, non-VOD channels are included.
@@ -899,6 +904,10 @@ class XtreamApiController extends Controller
 
             $cursor = $channelsQuery->cursor();
             $vodFileNameService = app(VodFileNameService::class);
+            // FORK: provider-prefix-free display titles + duplicate-variant
+            // group keys for the m3u-tv app (see DuplicateTitleService).
+            $duplicateTitleService = app(DuplicateTitleService::class);
+            $settings = app(GeneralSettings::class);
 
             // Dynamic-category membership for the listing. Only the
             // sources that advertise dynamic categories in
@@ -913,7 +922,7 @@ class XtreamApiController extends Controller
                 $dynamicRanksByChannel = XtreamCategoryService::dynamicCategoryRanksByItem($sourcePlaylist, isVod: true);
             }
 
-            return response()->stream(function () use ($cursor, $playlist, $baseUrl, $isCustomPlaylist, $vodFileNameService, $categoryId, $dynamicGroupId, $dynamicRanksByChannel, $numberSequence, $categoryNumbers) {
+            return response()->stream(function () use ($cursor, $playlist, $baseUrl, $isCustomPlaylist, $vodFileNameService, $duplicateTitleService, $settings, $categoryId, $dynamicGroupId, $dynamicRanksByChannel, $numberSequence, $categoryNumbers) {
                 $num = 0;
                 echo '[';
                 $first = true;
@@ -971,10 +980,24 @@ class XtreamApiController extends Controller
                     // category by TMDB rank without a per-category request.
                     $dynamicRanks = $dynamicRanksByChannel[(int) $channel->id] ?? null;
 
+                    $title = $channel->title_custom ?? $channel->title;
+                    // FORK: `clean_title` (configured provider prefixes
+                    // stripped) and `duplicate_key` (one per TMDB title) let
+                    // the m3u-tv app show one entry per movie with a version
+                    // picker. A user rename wins; otherwise the TMDB-enriched
+                    // name (when present) gives every copy the same canonical
+                    // title. DVR-created copies keep their "DVR - " title and
+                    // stay outside the grouping.
+                    $isDvrCopy = $channel->dvr_recording_id !== null;
+                    $displayTitle = $channel->title_custom
+                        ?? (trim((string) ($channel->info['name'] ?? '')) !== '' ? (string) $channel->info['name'] : $title);
+                    $cleanTitle = $isDvrCopy ? null : $duplicateTitleService->cleanTitle($displayTitle, false, $settings);
+                    $duplicateKey = $duplicateTitleService->movieKey($channel);
+
                     echo json_encode([
                         'num' => ChannelNumber::major($vodChannelNo),
-                        'name' => $channel->title_custom ?? $channel->title,
-                        'title' => $channel->title_custom ?? $channel->title,
+                        'name' => $title,
+                        'title' => $title,
                         'year' => $vodFileNameService->resolveMovieYearAsInt($channel),
                         'stream_type' => 'movie',
                         'stream_id' => $channel->id,
@@ -989,6 +1012,11 @@ class XtreamApiController extends Controller
                         // clients that don't know it ignore it, m3u-tv uses it
                         // to build its genre filter.
                         'genre' => (string) ($channel->info['genre'] ?? ''),
+                        // FORK: prefix-free display title and duplicate group
+                        // key (see DuplicateTitleService); absent for DVR
+                        // copies and rows without a TMDB id.
+                        ...($cleanTitle !== null ? ['clean_title' => $cleanTitle] : []),
+                        ...($duplicateKey !== null ? ['duplicate_key' => $duplicateKey] : []),
                         'added' => (string) ($channel->source_added_at ?? $channel->created_at)->timestamp,
                         'category_id' => $channelCategoryId,
                         'category_ids' => array_values(array_unique(array_merge(
@@ -1114,7 +1142,12 @@ class XtreamApiController extends Controller
                 $dynamicRanksBySeries = XtreamCategoryService::dynamicCategoryRanksByItem($sourcePlaylist, isVod: false);
             }
 
-            return response()->stream(function () use ($seriesIterable, $playlist, $baseUrl, $isCustomPlaylist, $tagUuid, $categoryId, $dynamicGroupId, $dynamicRanksBySeries) {
+            // FORK: shared provider-title helpers for `clean_title` /
+            // `duplicate_key` (see DuplicateTitleService).
+            $duplicateTitleService = app(DuplicateTitleService::class);
+            $settings = app(GeneralSettings::class);
+
+            return response()->stream(function () use ($seriesIterable, $playlist, $baseUrl, $isCustomPlaylist, $tagUuid, $duplicateTitleService, $settings, $categoryId, $dynamicGroupId, $dynamicRanksBySeries) {
                 $num = 0;
                 echo '[';
                 $first = true;
@@ -1164,6 +1197,10 @@ class XtreamApiController extends Controller
                     // listing's dynamic_positions).
                     $dynamicRanks = $dynamicRanksBySeries[(int) $seriesItem->id] ?? null;
 
+                    $isDvrSeries = $seriesItem->import_batch_no === 'dvr';
+                    $cleanTitle = $isDvrSeries ? null : $duplicateTitleService->cleanTitle($seriesItem->name, true, $settings);
+                    $duplicateKey = $duplicateTitleService->seriesKey($seriesItem);
+
                     $seriesRow = [
                         'num' => $num,
                         'name' => $seriesItem->name,
@@ -1173,6 +1210,11 @@ class XtreamApiController extends Controller
                         'cast' => $seriesItem->cast ?? '',
                         'director' => $seriesItem->director ?? '',
                         'genre' => $seriesItem->genre ?? '',
+                        // FORK: prefix-free display title and duplicate group
+                        // key (see DuplicateTitleService); absent for DVR
+                        // series and rows without a TMDB id.
+                        ...($cleanTitle !== null ? ['clean_title' => $cleanTitle] : []),
+                        ...($duplicateKey !== null ? ['duplicate_key' => $duplicateKey] : []),
                         'releaseDate' => ReleaseDate::normalize($seriesItem->release_date) ?? '',
                         'last_modified' => (string) ($lastModified),
                         'rating' => (string) TmdbRating::suppressIfLowVotes(

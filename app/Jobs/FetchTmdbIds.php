@@ -10,6 +10,7 @@ use App\Models\Group;
 use App\Models\Playlist;
 use App\Models\Series;
 use App\Models\User;
+use App\Services\DuplicateTitleService;
 use App\Services\GenreGroupReclassifyService;
 use App\Services\SyncPipelineService;
 use App\Services\TmdbService;
@@ -1663,31 +1664,10 @@ class FetchTmdbIds implements ShouldQueue
 
     protected function cleanTitleForSearch(?string $title, bool $isSeries = false): string
     {
-        $title = $title ?? '';
-
-        // FORK: collapse internal whitespace first - providers double the space in
-        // some prefixes ("EN  - Foo"), which made the literal "EN - " pattern miss
-        // and left the prefix in the TMDB query.
-        $title = preg_replace('/\s+/', ' ', $title) ?? $title;
-
-        $enabled = $isSeries
-            ? ($this->settings->stream_file_sync_name_filter_enabled ?? false)
-            : ($this->settings->vod_stream_file_sync_name_filter_enabled ?? false);
-        $patterns = $isSeries
-            ? ($this->settings->stream_file_sync_name_filter_patterns ?? [])
-            : ($this->settings->vod_stream_file_sync_name_filter_patterns ?? []);
-
-        if ($enabled && ! empty($patterns)) {
-            foreach ($patterns as $pattern) {
-                $title = str_replace($pattern, '', $title);
-            }
-        }
-
-        // Strip leading numbering ("123. " / "123) ") that remains after prefix removal.
-        // Requires whitespace after the separator so "3.10 to Yuma" is not mangled.
-        $title = preg_replace('/^\s*\d+[\.\)]\s+/', '', $title) ?? $title;
-
-        return trim($title);
+        // FORK: the implementation moved to DuplicateTitleService so the
+        // Xtream API's `clean_title`/`duplicate_key` keys reuse it. Still
+        // passed this job's settings instance (tests reflection-inject it).
+        return app(DuplicateTitleService::class)->cleanTitle($title, $isSeries, $this->settings);
     }
 
     /**
