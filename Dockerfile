@@ -140,14 +140,10 @@ WORKDIR /tmp
 
 # Build argtable2 (not in Alpine repos) then comskip from git.
 # Uses --virtual=builddeps to keep only the final binary in this layer.
-# ffmpeg-dev must come from edge to match the runtime ffmpeg ABI.
-# @edge tag doesn't work inside --virtual, so install ffmpeg-dev separately.
+# ffmpeg-dev comes from the same Alpine release as the runtime's ffmpeg, so the ABI matches.
 # Both are built with -std=gnu17 because GCC 15 defaults to C23, where their
 # K&R-style empty-parameter declarations (e.g. getopt(), OutputFrame()) break.
-RUN echo "@edge https://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories && \
-    echo "@edge https://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories && \
-    apk update && \
-    apk add --no-cache ffmpeg-dev@edge spirv-tools@edge && \
+RUN apk add --no-cache ffmpeg-dev && \
     apk add --no-cache --virtual=builddeps \
     autoconf automake libtool git wget tar build-base && \
     wget -q https://sourceforge.net/projects/argtable/files/argtable/argtable-2.13/argtable2-13.tar.gz && \
@@ -190,11 +186,19 @@ ENV GIT_BRANCH=${GIT_BRANCH} \
     WWWGROUP="m3ue" \
     WWWUSER="m3ue"
 
-# Add Alpine edge repositories and install ALL system packages in a single layer
-# This maximizes layer caching and reduces image size
-RUN echo "@edge https://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories && \
-    echo "@edge https://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories && \
-    apk update && apk add --no-cache \
+# Install ALL system packages in a single layer, all from the base image's own
+# Alpine release. Never mix in edge: it moves ahead of the release and drags in
+# libraries other packages here can't use (FFmpeg 9 needs libxml2.so.16, which
+# PostgreSQL here can't use). This maximizes layer caching and reduces image size.
+#
+# PHP_MIN: >=8.4.29 for the Dec 2026 security release (CVE-2024-8928 et al).
+# TEMPORARY arch split: Alpine's aarch64 builders stopped publishing on Dec 15
+# (alpine/infra/infra#10893), so v3.24 aarch64 still only has 8.4.28. arm64 keeps
+# >=8.4.28 until 8.4.29 lands there, then drop the split and require 8.4.29 for all.
+# `apk --print-arch` (not TARGETARCH) so legacy non-buildx builds get it right too.
+RUN PHP_MIN=8.4.29 && \
+    if [ "$(apk --print-arch)" = "aarch64" ]; then PHP_MIN=8.4.28; fi && \
+    apk add --no-cache \
     coreutils \
     openssl \
     supervisor \
@@ -211,13 +215,8 @@ RUN echo "@edge https://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/rep
     nodejs \
     npm \
     redis \
-    # FFmpeg 8.0 from Alpine edge (with matching edge deps to avoid symbol mismatches)
-    # glslang-libs, spirv-tools, and vulkan-loader must also come from edge
-    # to match the ABI that ffmpeg@edge was built against.
-    ffmpeg@edge \
-    glslang-libs@edge \
-    spirv-tools@edge \
-    vulkan-loader@edge \
+    # FFmpeg 8.1 from the image's own Alpine release.
+    ffmpeg \
     # >=1.30.7 for the Nov 2026 HTTP/2 + resolver CVEs (CVE-2026-123007 et al). The
     # version constraint also busts the cached apk layer in CI so it gets refetched.
     "nginx>=1.30.7" \
@@ -237,43 +236,39 @@ RUN echo "@edge https://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/rep
     py3-pip \
     # FORK: py3-lxml needed for streamlink's lxml dependency (upstream lacks it)
     py3-lxml \
-    # PHP from Alpine edge until the 8.4.28 security release (phpAfterShell,
-    # CVE-2026-126714 et al) is backported to 3.24. Every php84 package,
-    # including the base and pecl extensions, must come from edge together so
-    # they share one build. Switch back to the 3.24 packages once it lands.
-    # The >=8.4.28 constraint fails the build until edge has it, and busts the
-    # cached apk layer in CI so it gets refetched (same as nginx below).
-    "php84@edge>=8.4.28" \
-    "php84-common@edge>=8.4.28" \
-    php84-cli@edge \
-    php84-fpm@edge \
-    php84-posix@edge \
-    php84-openssl@edge \
-    php84-sqlite3@edge \
-    php84-gd@edge \
-    php84-curl@edge \
-    php84-intl@edge \
-    php84-imap@edge \
-    php84-mbstring@edge \
-    php84-xml@edge \
-    php84-zip@edge \
-    php84-bcmath@edge \
-    php84-soap@edge \
-    php84-xmlreader@edge \
-    php84-xmlwriter@edge \
-    php84-iconv@edge \
-    php84-ldap@edge \
-    php84-tokenizer@edge \
-    php84-msgpack@edge \
-    php84-opcache@edge \
-    php84-pdo_sqlite@edge \
-    php84-pdo_pgsql@edge \
-    php84-phar@edge \
-    php84-fileinfo@edge \
-    php84-pecl-igbinary@edge \
-    php84-pecl-imagick@edge \
-    php84-pecl-redis@edge \
-    php84-pcntl@edge && \
+    # See PHP_MIN above. The version constraint also busts the cached apk layer
+    # in CI so it gets refetched.
+    "php84>=${PHP_MIN}" \
+    "php84-common>=${PHP_MIN}" \
+    php84-cli \
+    php84-fpm \
+    php84-posix \
+    php84-openssl \
+    php84-sqlite3 \
+    php84-gd \
+    php84-curl \
+    php84-intl \
+    php84-imap \
+    php84-mbstring \
+    php84-xml \
+    php84-zip \
+    php84-bcmath \
+    php84-soap \
+    php84-xmlreader \
+    php84-xmlwriter \
+    php84-iconv \
+    php84-ldap \
+    php84-tokenizer \
+    php84-msgpack \
+    php84-opcache \
+    php84-pdo_sqlite \
+    php84-pdo_pgsql \
+    php84-phar \
+    php84-fileinfo \
+    php84-pecl-igbinary \
+    php84-pecl-imagick \
+    php84-pecl-redis \
+    php84-pcntl && \
     if [ "${INSTALL_CLAMAV}" = "true" ]; then \
         apk add --no-cache \
         clamav \

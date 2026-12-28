@@ -11,6 +11,16 @@ return [
     // local services (e.g., Jellyfin, Emby) are addressed by a private IP.
     'allow_private_webhook_urls' => env('ALLOW_PRIVATE_WEBHOOK_URLS', false),
 
+    // Let every user's stream checks (availability, stability, probes and channel scrubbers)
+    // reach private/reserved IP addresses. Admins' checks always can, for tuners on the local
+    // network. Disabled by default (SSRF protection).
+    'allow_private_stream_checks' => env('ALLOW_PRIVATE_STREAM_CHECKS', false),
+
+    // Let every user's M3U playlist, Xtream and EPG URLs point to private/reserved IP addresses.
+    // Admins' sources always can, for servers on the local network.
+    // Disabled by default (SSRF protection).
+    'allow_private_source_urls' => env('ALLOW_PRIVATE_SOURCE_URLS', false),
+
     // Master switch to completely disable the proxy integration for all users (including admins).
     // When false, no user can access proxy features, proxy tabs/nav are hidden,
     // and webhook registration is prevented from running.

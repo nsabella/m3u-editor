@@ -63,6 +63,12 @@ return [
             'guzzlehttp/guzzle',
             // updated alongside guzzlehttp/guzzle 7.12.1
             'guzzlehttp/psr7',
+            // v3.8.1 was the security patch for GHSA-wv76-v8xg-gx83 (quadratic RESP3 set parsing DoS),
+            // v3.8.2 for GHSA-wq5p-q267-q2qv (string options called as functions) and
+            // GHSA-694h-p8j6-pw4j (TLS settings dropped on discovered nodes)
+            'predis/predis',
+            // v4.2.5 was the security patch for GHSA-mp5c-9gfw-hcpj (untrusted input printed as code)
+            'nette/php-generator',
             // v5.7.6 was the deliberate upgrade target: fixes an MFA access-control
             // gap (panel access wasn't checked before presenting the MFA challenge,
             // v5.7.5) and hashes cached MFA codes by secret instead of secret+code
@@ -90,11 +96,15 @@ return [
             // v4.4.8 was the security patch for GHSA-mhf7-xp6r-6qrc (Authorize
             // bypass via reordered parameter keys and #[Json] execution order)
             'livewire/livewire',
-            // transitive deps of laravel/framework, bumped alongside it
+            // transitive deps of laravel/framework, bumped alongside it. nesbot/carbon 3.17.0 was
+            // the security patch for GHSA-5cvh-686p-h46c and GHSA-3hfg-7jjg-93f8 (quadratic parsing DoS)
             'nesbot/carbon',
             'symfony/http-foundation',
             'symfony/http-kernel',
             'symfony/mime',
+            // v8.1.15 was the security patch for CVE-2026-149630 ("{exception}" in
+            // exception messages logging the whole exception); diff reviewed in Vet
+            'symfony/error-handler',
             // v8.1.11 was the security patch for CVE-2026-118517, CVE-2026-118516
             // and GHSA-hwfg-qwvh-2wfx (sanitizer host bypass, route host matching, YAML DoS)
             'symfony/html-sanitizer',
@@ -126,6 +136,13 @@ return [
             // laravel/framework requires league/commonmark
             'league/commonmark',
             // ── Application-specific packages ────────────────────────────────
+            // v2.1.1 was the security patch for GHSA-7x3j-cp2v-qfch (PsqlMetaCommandScanner
+            // bypass letting a crafted PostgreSQL dump run OS commands); diff reviewed in Vet
+            'wnx/laravel-backup-restore',
+            // 4.4.1 was the security patch for GHSA-x2qr-f49m-x39g (SQL injection through the
+            // operator, aggregation and sort column arguments); required by filament/support,
+            // diff reviewed in Vet
+            'kirschbaum-development/eloquent-power-joins',
             'dedoc/scramble',
             'stechstudio/filament-impersonate',
             // dev-master dep — always "fresh", false-positive by design
