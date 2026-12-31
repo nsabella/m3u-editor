@@ -22,6 +22,7 @@ use App\Models\PlaylistAuth;
 use App\Models\Scopes\ExcludeAioFailoverClonesScope;
 use App\Models\StreamProfile;
 use App\Settings\GeneralSettings;
+use App\Support\PrivateNetworkGuard;
 use Exception;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Request;
@@ -32,6 +33,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\URL;
+use InvalidArgumentException;
 use Throwable;
 
 class M3uProxyService
@@ -1640,7 +1642,7 @@ class M3uProxyService
         $failovers = $this->usingResolver()
             ? $channel->failoverChannels()->count() > 0
             : $channel->failoverChannels()
-                ->select(['channels.id', 'channels.url', 'channels.url_custom', 'channels.playlist_id', 'channels.custom_playlist_id'])->get()
+                ->select(['channels.id', 'channels.url', 'channels.url_custom', 'channels.playlist_id', 'channels.custom_playlist_id', 'channels.user_id'])->get()
                 ->map(function ($ch) use ($playlist, $selectedProfile) {
                     // Use the selected profile as context if available
                     $urlContext = $selectedProfile ?? $playlist;
@@ -1712,7 +1714,7 @@ class M3uProxyService
             $this->enforceResolverConnectionLimit($profile);
 
             try {
-                $streamId = $this->createTranscodedStream($primaryUrl, $profile, $failovers, $userAgent, $headers, $metadata);
+                $streamId = $this->createTranscodedStream($primaryUrl, $profile, $failovers, $userAgent, $headers, $metadata, $channel->user_id);
             } catch (Exception $e) {
                 if ($selectedProfile && $reservationId) {
                     ProfileService::cancelReservation($selectedProfile, $reservationId);
@@ -1783,7 +1785,8 @@ class M3uProxyService
 
             try {
                 $streamId = $this->createStream($primaryUrl, $failovers, $userAgent, $headers, $metadata,
-                    $normalizeLiveOutput && $this->isNormalizableLiveChannel($actualChannel, $primaryUrl));
+                    $normalizeLiveOutput && $this->isNormalizableLiveChannel($actualChannel, $primaryUrl),
+                    $channel->user_id);
             } catch (Exception $e) {
                 if ($selectedProfile && $reservationId) {
                     ProfileService::cancelReservation($selectedProfile, $reservationId);
@@ -2201,7 +2204,7 @@ class M3uProxyService
             }
 
             try {
-                $streamId = $this->createTranscodedStream($url, $profile, $failovers, $userAgent, $headers, $metadata);
+                $streamId = $this->createTranscodedStream($url, $profile, $failovers, $userAgent, $headers, $metadata, $episode->user_id);
             } catch (Exception $e) {
                 if ($selectedProfile && $reservationId) {
                     ProfileService::cancelReservation($selectedProfile, $reservationId);
@@ -2256,7 +2259,7 @@ class M3uProxyService
             }
 
             try {
-                $streamId = $this->createStream($url, $failovers, $userAgent, $headers, $metadata);
+                $streamId = $this->createStream($url, $failovers, $userAgent, $headers, $metadata, ownerId: $episode->user_id);
             } catch (Exception $e) {
                 if ($selectedProfile && $reservationId) {
                     ProfileService::cancelReservation($selectedProfile, $reservationId);
@@ -2770,6 +2773,7 @@ class M3uProxyService
      * @param  string|null  $userAgent  Custom user agent
      * @param  array|null  $headers  Custom headers to send with the stream request
      * @param  array|null  $metadata  Additional metadata (e.g. ['id' => 123, 'type' => 'channel'])
+     * @param  int|null  $ownerId  The user whose stream it is, who decides the addresses it may reach
      * @return string Stream ID
      *
      * @throws Exception when API request fails
@@ -2781,6 +2785,7 @@ class M3uProxyService
         ?array $headers = [],
         ?array $metadata = [],
         bool $normalizeLiveOutput = false,
+        ?int $ownerId = null,
     ): string {
         try {
             $endpoint = $this->apiBaseUrl.'/streams';
@@ -2809,6 +2814,8 @@ class M3uProxyService
             }
 
             $this->applyGlobalStreamSettings($payload);
+
+            $failovers = $this->holdToOwner($payload, $url, $failovers, $ownerId);
 
             // If using failovers, provide the callback URL for smart failover handling, or list of URLs
             if ($failovers) {
@@ -2882,6 +2889,34 @@ class M3uProxyService
     }
 
     /**
+     * Hold a stream to the addresses its owner may reach: refused when its URL isn't one,
+     * without the failovers that aren't, and with the limit passed on for the redirects the
+     * proxy follows.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return bool|array<int, string> The failovers left
+     *
+     * @throws InvalidArgumentException when the URL is refused
+     */
+    private function holdToOwner(array &$payload, string $url, bool|array $failovers, ?int $ownerId): bool|array
+    {
+        $origins = PrivateNetworkGuard::streamOrigins($ownerId);
+        if ($origins === null) {
+            return $failovers;
+        }
+
+        if (! PrivateNetworkGuard::streamSourceAllowed($url, $origins)) {
+            throw new InvalidArgumentException(PrivateNetworkGuard::privateAddressRefusal());
+        }
+
+        $payload['private_origins'] = $origins;
+
+        return is_array($failovers)
+            ? array_values(array_filter($failovers, fn (string $failover): bool => PrivateNetworkGuard::streamSourceAllowed($failover, $origins)))
+            : $failovers;
+    }
+
+    /**
      * Register an arbitrary, already-resolved upstream URL with the proxy and return the
      * public URL a client should be redirected to. For callers outside the playlist/channel
      * system (e.g. NetworkStreamController) that already have a real, fetchable source URL
@@ -2896,8 +2931,9 @@ class M3uProxyService
         ?string $userAgent = null,
         string $format = 'raw',
         array $metadata = [],
+        ?int $ownerId = null,
     ): string {
-        $streamId = $this->createStream($url, false, $userAgent, $headers, $metadata);
+        $streamId = $this->createStream($url, false, $userAgent, $headers, $metadata, ownerId: $ownerId);
 
         return $this->buildProxyUrl($streamId, $format);
     }
@@ -2911,6 +2947,7 @@ class M3uProxyService
      * @param  string|null  $userAgent  Optional user agent
      * @param  array|null  $headers  Custom headers to send with the stream request
      * @param  array|null  $metadata  Stream metadata
+     * @param  int|null  $ownerId  The user whose stream it is, who decides the addresses it may reach
      * @return string The transcoded stream ID
      *
      * @throws Exception when API returns an error
@@ -2922,6 +2959,7 @@ class M3uProxyService
         ?string $userAgent = null,
         ?array $headers = [],
         ?array $metadata = [],
+        ?int $ownerId = null,
     ): string {
         try {
             $endpoint = $this->apiBaseUrl.'/transcode';
@@ -2941,6 +2979,8 @@ class M3uProxyService
                 $payload = [
                     'url' => $url,
                     'profile' => $profile->getProfileIdentifier(),
+                    // Only an admin's FFmpeg arguments may name files on the proxy's host
+                    'restrict_profile' => ! $profile->user?->isAdmin(),
                     'metadata' => $metadata,
                 ];
             }
@@ -2958,6 +2998,8 @@ class M3uProxyService
             }
 
             $this->applyGlobalStreamSettings($payload);
+
+            $failovers = $this->holdToOwner($payload, $url, $failovers, $ownerId);
 
             // If using failovers, provide the callback URL for smart failover handling, or list of URLs
             if ($failovers) {
@@ -3229,6 +3271,10 @@ class M3uProxyService
 
             $encodedPath = implode('/', array_map('rawurlencode', explode('/', $filePath)));
             $fileUrl = rtrim($baseUrl, '/').'/'.ltrim($encodedPath, '/');
+
+            if (! PrivateNetworkGuard::serverUrlAllowed($integration, $fileUrl)) {
+                return null;
+            }
 
             $headers = [];
             if ($integration->webdav_username && $integration->webdav_password) {
@@ -3586,7 +3632,7 @@ class M3uProxyService
      * The API base URL, with a scheme: it may be configured without one (e.g.
      * "m3u-proxy:38085"), and the proxy requires HTTP/HTTPS for stream_url.
      */
-    private function getInternalBaseUrl(): string
+    public function getInternalBaseUrl(): string
     {
         $baseUrl = $this->getApiBaseUrl();
 
@@ -3691,6 +3737,7 @@ class M3uProxyService
                     'channels.url_custom',
                     'channels.playlist_id',
                     'channels.custom_playlist_id',
+                    'channels.user_id',
                 ])->get();
 
             // The proxy's index counts switches, not positions in the list, so it falls behind
@@ -3750,6 +3797,11 @@ class M3uProxyService
                         'channel_id' => $failoverChannel->id,
                     ]);
 
+                    continue;
+                }
+
+                $origins = PrivateNetworkGuard::streamOrigins($failoverChannel->user_id);
+                if (! PrivateNetworkGuard::streamSourceAllowed($url, $origins)) {
                     continue;
                 }
 
@@ -3836,6 +3888,7 @@ class M3uProxyService
                     'episodes.id',
                     'episodes.url',
                     'episodes.playlist_id',
+                    'episodes.user_id',
                 ])->get();
 
             // If a fail condition status code was received, mark the appropriate playlist as invalid
@@ -3885,6 +3938,11 @@ class M3uProxyService
                         'episode_id' => $failoverEpisode->id,
                     ]);
 
+                    continue;
+                }
+
+                $origins = PrivateNetworkGuard::streamOrigins($failoverEpisode->user_id);
+                if (! PrivateNetworkGuard::streamSourceAllowed($url, $origins)) {
                     continue;
                 }
 
@@ -3977,7 +4035,7 @@ class M3uProxyService
      * in the already-loaded failover collection (Channel or Episode failover models,
      * both expose getEffectivePlaylist()).
      *
-     * @param  Collection<int, Channel|Episode>  $failoverCandidates
+     * @param  Collection<int, Channel>|Collection<int, Episode>  $failoverCandidates
      */
     protected function markPlaylistInvalidForFailover(Collection $failoverCandidates, string $playlistUuid, int $index, int $statusCode, int $timeoutMinutes): void
     {
@@ -4048,7 +4106,7 @@ class M3uProxyService
             'GET' => $request->get($url, $data),
             'POST' => $request->post($url, $data),
             'DELETE' => $request->delete($url, $data),
-            default => throw new \InvalidArgumentException("Unsupported HTTP method: {$method}"),
+            default => throw new InvalidArgumentException("Unsupported HTTP method: {$method}"),
         };
     }
 
@@ -4235,9 +4293,11 @@ class M3uProxyService
      *
      * Returns the network_id (= recording UUID) on success.
      *
+     * @param  array<int, string>|null  $origins  The private origins the capture may reach (PrivateNetworkGuard::streamOrigins()). Null is no limit.
+     *
      * @throws Exception when the proxy is unreachable or returns an error
      */
-    public function startDvrBroadcast(DvrRecording $recording, DvrSetting $setting, string $streamUrl): string
+    public function startDvrBroadcast(DvrRecording $recording, DvrSetting $setting, string $streamUrl, ?array $origins = null): string
     {
         if (empty($this->apiBaseUrl)) {
             throw new Exception('M3U Proxy base URL is not configured');
@@ -4277,6 +4337,11 @@ class M3uProxyService
                 'title' => $recording->title,
             ],
         ];
+
+        // FFmpeg follows redirects and playlists on the proxy, which holds it to these
+        if ($origins !== null) {
+            $payload['private_origins'] = $origins;
+        }
 
         $endpoint = $this->apiBaseUrl.'/broadcast/'.rawurlencode($networkId).'/start';
         $response = Http::timeout(10)
