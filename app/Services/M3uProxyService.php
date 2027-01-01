@@ -1714,7 +1714,8 @@ class M3uProxyService
             $this->enforceResolverConnectionLimit($profile);
 
             try {
-                $streamId = $this->createTranscodedStream($primaryUrl, $profile, $failovers, $userAgent, $headers, $metadata, $channel->user_id);
+                // FORK: VOD channels get the proxy's seekable VOD mode on HLS profiles
+                $streamId = $this->createTranscodedStream($primaryUrl, $profile, $failovers, $userAgent, $headers, $metadata, $channel->user_id, (bool) ($actualChannel->is_vod ?? false));
             } catch (Exception $e) {
                 if ($selectedProfile && $reservationId) {
                     ProfileService::cancelReservation($selectedProfile, $reservationId);
@@ -2204,7 +2205,9 @@ class M3uProxyService
             }
 
             try {
-                $streamId = $this->createTranscodedStream($url, $profile, $failovers, $userAgent, $headers, $metadata, $episode->user_id);
+                // FORK: series episodes are always on demand, so they get the
+                // proxy's seekable VOD mode on HLS profiles
+                $streamId = $this->createTranscodedStream($url, $profile, $failovers, $userAgent, $headers, $metadata, $episode->user_id, true);
             } catch (Exception $e) {
                 if ($selectedProfile && $reservationId) {
                     ProfileService::cancelReservation($selectedProfile, $reservationId);
@@ -2960,6 +2963,7 @@ class M3uProxyService
         ?array $headers = [],
         ?array $metadata = [],
         ?int $ownerId = null,
+        bool $seekableVod = false, // FORK: request the proxy's seekable VOD mode
     ): string {
         try {
             $endpoint = $this->apiBaseUrl.'/transcode';
@@ -2983,6 +2987,14 @@ class M3uProxyService
                     'restrict_profile' => ! $profile->user?->isAdmin(),
                     'metadata' => $metadata,
                 ];
+
+                // FORK: seekable VOD transcode. A VOD/series stream on an HLS profile is
+                // started in the proxy's VOD mode, which publishes a complete static
+                // playlist (real duration, seek bar) instead of streaming from t=0.
+                // Live streams and every non-HLS profile are sent exactly as before.
+                if ($seekableVod && $this->isSeekableProfileFormat($profile)) {
+                    $payload['mode'] = 'vod';
+                }
             }
 
             // Handle strict_live_ts flag if set in metadata
@@ -3105,6 +3117,15 @@ class M3uProxyService
                 : 0;
         } catch (Exception $e) {
         }
+    }
+
+    /**
+     * FORK: whether a profile's output format is HLS, i.e. the only format the
+     * proxy can serve as a seekable VOD playlist.
+     */
+    protected function isSeekableProfileFormat(StreamProfile $profile): bool
+    {
+        return in_array(strtolower($profile->format ?? ''), ['m3u8', 'hls'], true);
     }
 
     /**

@@ -6391,7 +6391,7 @@ class XtreamApiController extends Controller
      * proxy, so clients should present the proxy as locked on — profile selection
      * still applies.
      *
-     * @return array{forced: bool, profiles: array<int, array{id: int, name: string, description: string|null, format: string|null}>}|array{}
+     * @return array{forced: bool, profiles: array<int, array{id: int, name: string, description: string|null, format: string|null, seekable: bool}>}|array{}
      */
     private function resolveProxyData($playlist, array $features, string $authMethod, ?PlaylistAuth $playlistAuth): array
     {
@@ -6425,6 +6425,9 @@ class XtreamApiController extends Controller
                     'name' => $profile->name,
                     'description' => $profile->description,
                     'format' => $profile->format,
+                    // FORK: HLS profiles are seekable for VOD/series on the fork's proxy;
+                    // older clients ignore the extra key.
+                    'seekable' => in_array(strtolower($profile->format ?? ''), ['m3u8', 'hls'], true),
                 ])
                 ->values()
                 ->all(),

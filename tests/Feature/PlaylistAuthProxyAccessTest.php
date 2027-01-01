@@ -104,7 +104,8 @@ test('proxy profile payload never exposes ffmpeg args or cookies path', function
 
     $profile = $response->json('m3u_editor.proxy.profiles.0');
 
-    expect(array_keys($profile))->toBe(['id', 'name', 'description', 'format'])
+    // FORK: `seekable` advertises whether the profile supports seekable VOD playback
+    expect(array_keys($profile))->toBe(['id', 'name', 'description', 'format', 'seekable'])
         ->and($response->getContent())->not->toContain('libx264');
 });
 
